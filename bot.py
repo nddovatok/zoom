@@ -234,19 +234,33 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
     except ImportError:
         raise RuntimeError("Browser dependency is unavailable.") from None
 
-    print("Starting browser session.")
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage"],
-        )
-        context = browser.new_context(permissions=[])
-        page = context.new_page()
-        try:
+    stage = "starting Playwright"
+    browser = None
+    context = None
+    print("Starting browser session.", flush=True)
+
+    try:
+        with sync_playwright() as playwright:
+            stage = "launching Chromium"
+            print("Diagnostic: launching Chromium.", flush=True)
+            browser = playwright.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            print("Diagnostic: Chromium launched.", flush=True)
+
+            stage = "creating browser context"
+            context = browser.new_context(permissions=[])
+            page = context.new_page()
+            print("Diagnostic: browser context created.", flush=True)
+
+            stage = "opening meeting page"
             page.goto(meeting["zoom_url"], wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(1500)
+            print("Diagnostic: meeting page loaded.", flush=True)
 
-            _click_first(
+            stage = "opening browser join form"
+            browser_join_clicked = _click_first(
                 page,
                 [
                     "a:has-text('Join from your browser')",
@@ -254,8 +268,13 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                     "text=/Join from your browser/i",
                 ],
             )
+            if browser_join_clicked:
+                print("Diagnostic: browser join link clicked.", flush=True)
+            else:
+                print("Diagnostic: browser join link not found; continuing.", flush=True)
             page.wait_for_timeout(1000)
 
+            stage = "finding display-name field"
             name_ok = _fill_first(
                 page,
                 [
@@ -266,11 +285,18 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                 ],
                 meeting["display_name"],
             )
+            print(
+                "Diagnostic: display-name field found."
+                if name_ok
+                else "Diagnostic: display-name field not found.",
+                flush=True,
+            )
             if not name_ok:
                 raise RuntimeError("Name field was not available.")
 
             if meeting["passcode"]:
-                _fill_first(
+                stage = "finding and filling passcode field"
+                passcode_ok = _fill_first(
                     page,
                     [
                         "input#inputpasscode",
@@ -280,8 +306,15 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                     ],
                     meeting["passcode"],
                 )
+                print(
+                    "Diagnostic: separate passcode field filled."
+                    if passcode_ok
+                    else "Diagnostic: separate passcode field not found.",
+                    flush=True,
+                )
 
-            _click_first(
+            stage = "submitting join form"
+            join_clicked = _click_first(
                 page,
                 [
                     "button:has-text('Join')",
@@ -290,8 +323,14 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                 ],
                 timeout_ms=10000,
             )
+            print(
+                "Diagnostic: join button clicked."
+                if join_clicked
+                else "Diagnostic: join button not found.",
+                flush=True,
+            )
 
-            # Wait for the meeting UI or the waiting-room state. Never solve or bypass checks.
+            stage = "waiting for meeting or waiting room"
             joined_or_waiting = False
             join_deadline = time.monotonic() + 180
             state_selectors = [
@@ -309,13 +348,40 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
             if not joined_or_waiting:
                 raise RuntimeError("Meeting join could not be confirmed.")
 
-            print("Join flow reached the meeting or waiting room.")
+            print("Join flow reached the meeting or waiting room.", flush=True)
+            stage = "keeping meeting session open"
             while time.time() < end_timestamp:
                 page.wait_for_timeout(5000)
-            print("Session finished.")
-        finally:
-            context.close()
-            browser.close()
+            print("Session finished.", flush=True)
+
+    except Exception as exc:
+        # Log only a fixed stage label and exception class. Never print exception text,
+        # page content, URLs, meeting IDs, names, or passcodes.
+        print(
+            f"Diagnostic: failed during {stage} ({type(exc).__name__}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
+    finally:
+        if context is not None:
+            try:
+                context.close()
+            except Exception as exc:
+                print(
+                    f"Diagnostic: browser context cleanup failed ({type(exc).__name__}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception as exc:
+                print(
+                    f"Diagnostic: browser cleanup failed ({type(exc).__name__}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
 
 def main(argv: list[str] | None = None) -> int:
