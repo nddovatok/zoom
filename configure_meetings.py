@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import argparse
 import getpass
 import json
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from bot import ConfigError, validate_config
 
@@ -94,14 +96,26 @@ def upload_secret(config: dict) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Configure Zoom meetings for GitHub Actions.")
+    parser.add_argument("--save-local", action="store_true", help="Also save a local config.json for desktop manual launch.")
+    args = parser.parse_args()
     try:
         config = build_config()
         upload_secret(config)
+        if args.save_local:
+            Path("config.json").write_text(
+                json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
     except (ConfigError, OSError, RuntimeError, subprocess.CalledProcessError, KeyboardInterrupt):
         print("Setup was not completed. Check GitHub CLI authentication and the input values.", file=sys.stderr)
         return 1
 
-    print("ZOOM_MEETINGS_JSON was saved as a repository secret. No local configuration file was created.")
+    print("ZOOM_MEETINGS_JSON was saved as a repository secret.")
+    if args.save_local:
+        print("A local config.json was also created. It contains meeting links and passcodes; keep it private.")
+    else:
+        print("No local configuration file was created.")
     return 0
 
 
