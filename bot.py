@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import date, datetime, time as clock_time, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+WEEKDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+ZOOM_HOSTS = ("zoom.us", "zoom.com", "zoomgov.com")
+MAX_MEETINGS = 100
+MAX_DURATION_MIN = 180
+
+
+class ConfigError(ValueError):
+    """A configuration problem with a deliberately non-sensitive message."""
+
+
+def _safe_text(value: Any, *, max_length: int, default: str = "") -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ConfigError("Configuration is invalid.")
+    value = value.strip()
+    if len(value) > max_length or any(ord(char) < 32 for char in value):
+        raise ConfigError("Configuration is invalid.")
+    return value
+
+
+def _bounded_int(value: Any, low: int, high: int, default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ConfigError("Configuration is invalid.")
+    return value
+
+
+def _validate_zoom_url(value: Any) -> str:
+    url = _safe_text(value, max_length=2048)
+    try:
+        parsed = urlsplit(url)
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        raise ConfigError("Configuration is invalid.") from None
+    allowed = any(hostname == root or hostname.endswith("." + root) for root in ZOOM_HOSTS)
+    if parsed.scheme != "https" or not allowed or not parsed.path or parsed.username or parsed.password:
+        raise ConfigError("Configuration is invalid.")
+    return url
+
+
+def _parse_start(value: Any) -> tuple[str, datetime | None, clock_time | None]:
+    raw = _safe_text(value, max_length=16)
+    try:
+        one_time = datetime.strptime(raw, "%Y-%m-%d %H:%M")
+        return raw, one_time, None
+    except ValueError:
+        pass
+    try:
+        weekly = datetime.strptime(raw, "%H:%M").time()
+        return raw, None, weekly
+    except ValueError:
+        raise ConfigError("Configuration is invalid.") from None
+
+
+def validate_config(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ConfigError("Configuration is invalid.")
+
+    timezone_name = _safe_text(data.get("timezone", "Europe/Kyiv"), max_length=64)
+    try:
+        ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ConfigError("Configuration is invalid.") from None
+
+    meetings = data.get("meetings")
+    if not isinstance(meetings, list) or not 1 <= len(meetings) <= MAX_MEETINGS:
+        raise ConfigError("Configuration is invalid.")
+
+    normalized: list[dict[str, Any]] = []
+    for item in meetings:
+        if not isinstance(item, dict):
+            raise ConfigError("Configuration is invalid.")
+        zoom_url = _validate_zoom_url(item.get("zoom_url"))
+        start, one_time, _weekly_time = _parse_start(item.get("start"))
+
+        days_value = item.get("days", [])
+        if one_time is None:
+            if not isinstance(days_value, list) or not days_value:
+                raise ConfigError("Configuration is invalid.")
+            days = [_safe_text(day, max_length=3).lower() for day in days_value]
+            if len(set(days)) != len(days) or any(day not in WEEKDAYS for day in days):
+                raise ConfigError("Configuration is invalid.")
+        else:
+            if days_value not in (None, []):
+                raise ConfigError("Configuration is invalid.")
+            days = []
+
+        duration = _bounded_int(item.get("duration_min"), 1, MAX_DURATION_MIN, 60)
+        lead = _bounded_int(item.get("join_lead_min"), 0, 15, 5)
+        grace = _bounded_int(item.get("join_grace_min"), 0, 15, 5)
+        display_name = _safe_text(item.get("display_name"), max_length=64, default="Guest") or "Guest"
+        passcode = _safe_text(item.get("passcode"), max_length=64)
+
+        normalized.append(
+            {
+                "zoom_url": zoom_url,
+                "start": start,
+                "days": days,
+                "duration_min": duration,
+                "join_lead_min": lead,
+                "join_grace_min": grace,
+                "display_name": display_name,
+                "passcode": passcode,
+            }
+        )
+
+    return {"timezone": timezone_name, "meetings": normalized}
+
+
+def load_config(config_path: str | None = None) -> dict[str, Any]:
+    raw = os.environ.get("ZOOM_MEETINGS_JSON", "")
+    if not raw:
+        path = Path(config_path or "config.json")
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            raise ConfigError("Configuration is unavailable.") from None
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        raise ConfigError("Configuration is invalid.") from None
+    return validate_config(data)
+
+
+def due_meeting_indices(config: dict[str, Any], now: datetime | None = None) -> list[int]:
+    zone = ZoneInfo(config["timezone"])
+    current = now or datetime.now(zone)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=zone)
+    else:
+        current = current.astimezone(zone)
+
+    matches: list[int] = []
+    for index, meeting in enumerate(config["meetings"]):
+        start = meeting["start"]
+        if len(start) > 5:
+            scheduled = datetime.strptime(start, "%Y-%m-%d %H:%M").replace(tzinfo=zone)
+            if current.date() != scheduled.date():
+                continue
+        else:
+            if WEEKDAYS_INV[current.weekday()] not in meeting["days"]:
+                continue
+            scheduled_time = datetime.strptime(start, "%H:%M").time()
+            scheduled = datetime.combine(current.date(), scheduled_time, tzinfo=zone)
+
+        delta_minutes = (current - scheduled).total_seconds() / 60
+        if -meeting["join_lead_min"] <= delta_minutes <= meeting["join_grace_min"]:
+            matches.append(index)
+
+    return matches
+
+
+WEEKDAYS_INV = {value: key for key, value in WEEKDAYS.items()}
+
+
+def _write_check_output(due: bool, meeting_index: int | None) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if output_path:
+        with open(output_path, "a", encoding="utf-8") as output:
+            output.write(f"due={'true' if due else 'false'}\n")
+            if meeting_index is not None:
+                output.write(f"meeting_index={meeting_index}\n")
+    else:
+        print("DUE" if due else "NOT_DUE")
+
+
+def _first_visible(page: Any, selectors: list[str]) -> Any | None:
+    for selector in selectors:
+        try:
+            locator = page.locator(selector).first
+            if locator.count() and locator.is_visible():
+                return locator
+        except Exception:
+            continue
+    return None
+
+
+def _click_first(page: Any, selectors: list[str], timeout_ms: int = 4000) -> bool:
+    locator = _first_visible(page, selectors)
+    if locator is None:
+        return False
+    try:
+        locator.click(timeout=timeout_ms)
+        return True
+    except Exception:
+        return False
+
+
+def _fill_first(page: Any, selectors: list[str], value: str) -> bool:
+    locator = _first_visible(page, selectors)
+    if locator is None:
+        return False
+    try:
+        locator.fill(value, timeout=5000)
+        return True
+    except Exception:
+        return False
+
+
+def _scheduled_datetime(config: dict[str, Any], meeting: dict[str, Any], now: datetime) -> datetime:
+    zone = ZoneInfo(config["timezone"])
+    if len(meeting["start"]) > 5:
+        return datetime.strptime(meeting["start"], "%Y-%m-%d %H:%M").replace(tzinfo=zone)
+    return datetime.combine(now.astimezone(zone).date(), datetime.strptime(meeting["start"], "%H:%M").time(), tzinfo=zone)
+
+
+def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
+    if not 0 <= meeting_index < len(config["meetings"]):
+        raise ConfigError("Configuration is invalid.")
+
+    meeting = config["meetings"][meeting_index]
+    now = datetime.now(ZoneInfo(config["timezone"]))
+    scheduled = _scheduled_datetime(config, meeting, now)
+    end_timestamp = (scheduled + timedelta(minutes=meeting["duration_min"])).timestamp()
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise RuntimeError("Browser dependency is unavailable.") from None
+
+    print("Starting browser session.")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
+        context = browser.new_context(permissions=[])
+        page = context.new_page()
+        try:
+            page.goto(meeting["zoom_url"], wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1500)
+
+            _click_first(
+                page,
+                [
+                    "a:has-text('Join from your browser')",
+                    "button:has-text('Join from your browser')",
+                    "text=/Join from your browser/i",
+                ],
+            )
+            page.wait_for_timeout(1000)
+
+            name_ok = _fill_first(
+                page,
+                [
+                    "input#inputname",
+                    "input[name='inputname']",
+                    "input[placeholder*='name' i]",
+                    "input[aria-label*='name' i]",
+                ],
+                meeting["display_name"],
+            )
+            if not name_ok:
+                raise RuntimeError("Name field was not available.")
+
+            if meeting["passcode"]:
+                _fill_first(
+                    page,
+                    [
+                        "input#inputpasscode",
+                        "input[name='inputpasscode']",
+                        "input[type='password']",
+                        "input[placeholder*='passcode' i]",
+                    ],
+                    meeting["passcode"],
+                )
+
+            _click_first(
+                page,
+                [
+                    "button:has-text('Join')",
+                    "button:has-text('.join')",
+                    "input[type='submit']",
+                ],
+                timeout_ms=10000,
+            )
+
+            # Wait for the meeting UI or the waiting-room state. Never solve or bypass checks.
+            joined_or_waiting = False
+            join_deadline = time.monotonic() + 180
+            state_selectors = [
+                "button[aria-label*='Leave' i]",
+                "button:has-text('Leave')",
+                "text=/Waiting for the host|Please wait for the host|Waiting Room/i",
+                "text=/Mute|Unmute/i",
+            ]
+            while time.monotonic() < join_deadline:
+                if _first_visible(page, state_selectors) is not None:
+                    joined_or_waiting = True
+                    break
+                page.wait_for_timeout(1000)
+
+            if not joined_or_waiting:
+                raise RuntimeError("Meeting join could not be confirmed.")
+
+            print("Join flow reached the meeting or waiting room.")
+            while time.time() < end_timestamp:
+                page.wait_for_timeout(5000)
+            print("Session finished.")
+        finally:
+            context.close()
+            browser.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Join a configured Zoom meeting on schedule.")
+    parser.add_argument("--check", action="store_true", help="Check whether a meeting is due.")
+    parser.add_argument("--config", help="Optional local configuration file (never commit it).")
+    args = parser.parse_args(argv)
+
+    try:
+        config = load_config(args.config)
+        if args.check:
+            due = due_meeting_indices(config)
+            if len(due) > 1:
+                raise ConfigError("More than one meeting is due at the same time.")
+            _write_check_output(bool(due), due[0] if due else None)
+            return 0
+
+        raw_index = os.environ.get("ZOOM_MEETING_INDEX", "")
+        if not raw_index.isdigit():
+            raise ConfigError("Configuration is invalid.")
+        join_meeting(config, int(raw_index))
+        return 0
+    except ConfigError:
+        print("Configuration is unavailable or invalid.", file=sys.stderr)
+        return 2
+    except Exception:
+        # Do not print exception text: browser errors can contain invite URLs or meeting data.
+        print("Execution failed. Sensitive diagnostics were suppressed.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
