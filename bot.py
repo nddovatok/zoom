@@ -3,10 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 import time
-from datetime import date, datetime, time as clock_time, timedelta
+from datetime import datetime, time as clock_time, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -138,30 +137,46 @@ def load_config(config_path: str | None = None) -> dict[str, Any]:
     return validate_config(data)
 
 
+def _localize(value: datetime, zone: ZoneInfo) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=zone)
+    return value.astimezone(zone)
+
+
+def _scheduled_occurrences(
+    config: dict[str, Any], meeting: dict[str, Any], current: datetime
+) -> list[datetime]:
+    """Return nearby occurrences, including meetings whose join window crosses midnight."""
+    zone = ZoneInfo(config["timezone"])
+    local_current = _localize(current, zone)
+    start = meeting["start"]
+
+    if len(start) > 5:
+        scheduled = datetime.strptime(start, "%Y-%m-%d %H:%M").replace(tzinfo=zone)
+        return [scheduled]
+
+    scheduled_time = datetime.strptime(start, "%H:%M").time()
+    occurrences: list[datetime] = []
+    for day_offset in (-1, 0, 1):
+        scheduled_date = local_current.date() + timedelta(days=day_offset)
+        weekday = WEEKDAYS_INV[scheduled_date.weekday()]
+        if weekday in meeting["days"]:
+            occurrences.append(datetime.combine(scheduled_date, scheduled_time, tzinfo=zone))
+    return occurrences
+
+
 def due_meeting_indices(config: dict[str, Any], now: datetime | None = None) -> list[int]:
     zone = ZoneInfo(config["timezone"])
-    current = now or datetime.now(zone)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=zone)
-    else:
-        current = current.astimezone(zone)
+    current = _localize(now or datetime.now(zone), zone)
 
     matches: list[int] = []
     for index, meeting in enumerate(config["meetings"]):
-        start = meeting["start"]
-        if len(start) > 5:
-            scheduled = datetime.strptime(start, "%Y-%m-%d %H:%M").replace(tzinfo=zone)
-            if current.date() != scheduled.date():
-                continue
-        else:
-            if WEEKDAYS_INV[current.weekday()] not in meeting["days"]:
-                continue
-            scheduled_time = datetime.strptime(start, "%H:%M").time()
-            scheduled = datetime.combine(current.date(), scheduled_time, tzinfo=zone)
-
-        delta_minutes = (current - scheduled).total_seconds() / 60
-        if -meeting["join_lead_min"] <= delta_minutes <= meeting["join_grace_min"]:
-            matches.append(index)
+        for scheduled in _scheduled_occurrences(config, meeting, current):
+            # Timestamps compare elapsed time correctly across daylight-saving changes.
+            delta_minutes = (current.timestamp() - scheduled.timestamp()) / 60
+            if -meeting["join_lead_min"] <= delta_minutes <= meeting["join_grace_min"]:
+                matches.append(index)
+                break
 
     return matches
 
@@ -292,9 +307,13 @@ def _fill_first(page: Any, selectors: list[str], value: str) -> bool:
 
 def _scheduled_datetime(config: dict[str, Any], meeting: dict[str, Any], now: datetime) -> datetime:
     zone = ZoneInfo(config["timezone"])
-    if len(meeting["start"]) > 5:
-        return datetime.strptime(meeting["start"], "%Y-%m-%d %H:%M").replace(tzinfo=zone)
-    return datetime.combine(now.astimezone(zone).date(), datetime.strptime(meeting["start"], "%H:%M").time(), tzinfo=zone)
+    current = _localize(now, zone)
+    candidates = _scheduled_occurrences(config, meeting, current)
+    if not candidates:
+        raise ConfigError("No scheduled occurrence is available.")
+    # The initial schedule check may happen before browser setup finishes.
+    # Keep the occurrence selected by that check even if setup crosses the grace boundary.
+    return min(candidates, key=lambda scheduled: abs(current.timestamp() - scheduled.timestamp()))
 
 
 def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
@@ -396,41 +415,53 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                 raise RuntimeError("Zoom display-name field could not be filled.")
             print("Diagnostic: display-name field filled.", flush=True)
 
+            passcode_selectors = [
+                "input#inputpasscode",
+                "input[name='inputpasscode']",
+                "input[type='password']",
+                "input[placeholder*='passcode' i]",
+            ]
+            passcode_filled = False
             if meeting["passcode"]:
                 stage = "finding and filling passcode field"
-                passcode_ok = _fill_first(
-                    name_page,
-                    [
-                        "input#inputpasscode",
-                        "input[name='inputpasscode']",
-                        "input[type='password']",
-                        "input[placeholder*='passcode' i]",
-                    ],
-                    meeting["passcode"],
+                passcode_filled = _fill_first(
+                    name_page, passcode_selectors, meeting["passcode"]
                 )
                 print(
                     "Diagnostic: separate passcode field filled."
-                    if passcode_ok
-                    else "Diagnostic: separate passcode field not found.",
+                    if passcode_filled
+                    else "Diagnostic: passcode prompt not present before first submission.",
                     flush=True,
                 )
 
+            join_button_selectors = [
+                "button:has-text('Join Meeting')",
+                "button:text-is('Join')",
+                "input[type='submit']",
+            ]
             stage = "submitting join form"
             join_clicked = _click_first(
-                name_page,
-                [
-                    "button:has-text('Join')",
-                    "button:has-text('Join Meeting')",
-                    "input[type='submit']",
-                ],
-                timeout_ms=10000,
+                name_page, join_button_selectors, timeout_ms=10000
             )
-            print(
-                "Diagnostic: join button clicked."
-                if join_clicked
-                else "Diagnostic: join button not found.",
-                flush=True,
-            )
+            if not join_clicked:
+                raise RuntimeError("Zoom join button could not be clicked.")
+            print("Diagnostic: join button clicked.", flush=True)
+
+            if meeting["passcode"] and not passcode_filled:
+                stage = "waiting for separate passcode prompt"
+                passcode_page, _passcode_locator = _wait_for_visible(
+                    context, passcode_selectors, timeout_ms=15000
+                )
+                if passcode_page is None or not _fill_first(
+                    passcode_page, passcode_selectors, meeting["passcode"]
+                ):
+                    raise RuntimeError("Zoom separate passcode prompt did not appear.")
+                stage = "submitting separate passcode"
+                if not _click_first(
+                    passcode_page, join_button_selectors, timeout_ms=10000
+                ):
+                    raise RuntimeError("Zoom passcode submission button could not be clicked.")
+                print("Diagnostic: separate passcode submitted.", flush=True)
 
             stage = "waiting for meeting or waiting room"
             joined_or_waiting = False
@@ -439,7 +470,6 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                 "button[aria-label*='Leave' i]",
                 "button:has-text('Leave')",
                 "text=/Waiting for the host|Please wait for the host|Waiting Room/i",
-                "text=/Mute|Unmute/i",
             ]
             while time.monotonic() < join_deadline:
                 state_page, _state_locator = _wait_for_visible(
