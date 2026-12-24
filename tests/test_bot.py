@@ -169,6 +169,26 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(scheduled.hour, 23)
         self.assertEqual(scheduled.minute, 58)
 
+    def test_scheduled_datetime_keeps_occurrence_if_browser_setup_crosses_grace_boundary(self):
+        from bot import _scheduled_datetime
+
+        config = validate_config(
+            {
+                "timezone": "Europe/Kyiv",
+                "meetings": [
+                    {
+                        "zoom_url": "https://zoom.us/j/12345678901",
+                        "start": "09:00",
+                        "days": ["thu"],
+                    }
+                ],
+            }
+        )
+        now = datetime(2026, 12, 24, 9, 12, tzinfo=ZoneInfo("Europe/Kyiv"))
+        scheduled = _scheduled_datetime(config, config["meetings"][0], now)
+        self.assertEqual(scheduled.hour, 9)
+        self.assertEqual(scheduled.minute, 0)
+
     def test_multiple_meetings_can_have_separate_schedules(self):
         config = validate_config(
             {

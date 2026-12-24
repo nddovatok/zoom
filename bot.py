@@ -309,16 +309,11 @@ def _scheduled_datetime(config: dict[str, Any], meeting: dict[str, Any], now: da
     zone = ZoneInfo(config["timezone"])
     current = _localize(now, zone)
     candidates = _scheduled_occurrences(config, meeting, current)
-    due = [
-        scheduled
-        for scheduled in candidates
-        if -meeting["join_lead_min"]
-        <= (current.timestamp() - scheduled.timestamp()) / 60
-        <= meeting["join_grace_min"]
-    ]
-    if not due:
-        raise ConfigError("No scheduled occurrence is currently due.")
-    return min(due, key=lambda scheduled: abs(current.timestamp() - scheduled.timestamp()))
+    if not candidates:
+        raise ConfigError("No scheduled occurrence is available.")
+    # The initial schedule check may happen before browser setup finishes.
+    # Keep the occurrence selected by that check even if setup crosses the grace boundary.
+    return min(candidates, key=lambda scheduled: abs(current.timestamp() - scheduled.timestamp()))
 
 
 def join_meeting(config: dict[str, Any], meeting_index: int) -> None:

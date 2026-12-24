@@ -25,10 +25,10 @@ GitHub Actions logs and run metadata for public repositories are visible to the 
 3. Install dependencies: `python -m pip install -r requirements.txt`.
 4. Install and authenticate GitHub CLI: `gh auth login`.
 5. Run `python configure_meetings.py`.
-4. Enter each invitation URL at the hidden prompt. The URL is not echoed to the terminal.
-5. Choose either a recurring time (`HH:MM`) and weekdays, or a one-time date (`YYYY-MM-DD HH:MM`).
-6. Enter duration, join lead time, late-start grace period, and the Zoom display name. Display name and separate passcode are also entered through hidden prompts.
-7. The wizard sends the JSON directly to `gh secret set` through standard input. It does not write a local configuration file.
+6. Enter each invitation URL at the hidden prompt. The URL is not echoed to the terminal.
+7. Choose either a recurring time (`HH:MM`) and weekdays, or a one-time date (`YYYY-MM-DD HH:MM`).
+8. Enter duration, join lead time, late-start grace period, and the Zoom display name. Display name and separate passcode are also entered through hidden prompts.
+9. The wizard sends the JSON directly to `gh secret set` through standard input. It does not write a local configuration file.
 
 The wizard finds the target repository from the current Git working directory. Run it from the intended repository. The secret is named `ZOOM_MEETINGS_JSON`.
 
