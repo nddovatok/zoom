@@ -318,14 +318,14 @@ def _scheduled_datetime(config: dict[str, Any], meeting: dict[str, Any], now: da
     return min(candidates, key=lambda scheduled: abs(current.timestamp() - scheduled.timestamp()))
 
 
-def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
+def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = False) -> None:
     if not 0 <= meeting_index < len(config["meetings"]):
         raise ConfigError("Configuration is invalid.")
 
     meeting = config["meetings"][meeting_index]
     now = datetime.now(ZoneInfo(config["timezone"]))
     scheduled = _scheduled_datetime(config, meeting, now)
-    end_timestamp = (scheduled + timedelta(minutes=meeting["duration_min"])).timestamp()
+    end_timestamp = (time.time() + meeting["duration_min"] * 60) if manual else (scheduled + timedelta(minutes=meeting["duration_min"])).timestamp()
 
     try:
         from playwright.sync_api import sync_playwright
@@ -358,7 +358,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
             logger.info("Страница встречи загружена.")
 
             if _dismiss_zoom_app_prompt(context):
-                print("Diagnostic: Zoom application prompt dismissed.", flush=True)
+                logger.info("Закрыто предложение открыть приложение Zoom.")
 
             stage = "finding Zoom browser-join link or display-name form"
             entry_page, _entry_locator = _wait_for_visible(
@@ -375,12 +375,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                 )
 
             if entry_page is None:
-                print(
-                    "Diagnostic: no browser-join link or display-name form appeared; "
-                    "browser joining may be disabled by host settings or meeting security.",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                logger.error("Не найдена форма входа через браузер; проверьте настройки встречи и разрешение входа через браузер.")
                 raise RuntimeError("Zoom browser joining is unavailable.")
 
             if _first_visible(entry_page, ZOOM_NAME_SELECTORS) is not None:
@@ -429,12 +424,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                 passcode_filled = _fill_first(
                     name_page, passcode_selectors, meeting["passcode"]
                 )
-                print(
-                    "Diagnostic: separate passcode field filled."
-                    if passcode_filled
-                    else "Diagnostic: passcode prompt not present before first submission.",
-                    flush=True,
-                )
+                logger.info("Поле кода доступа заполнено." if passcode_filled else "Отдельное поле кода доступа пока не отображается.")
 
             join_button_selectors = [
                 "button:has-text('Join Meeting')",
@@ -496,7 +486,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
     except Exception as exc:
         # Log only a fixed stage label and exception class. Never print exception text,
         # page content, URLs, meeting IDs, names, or passcodes.
-        logger.exception("Ошибка на этапе «%s» (%s).", stage, type(exc).__name__)
+        logger.error("Ошибка на этапе «%s» (%s).\n%s", stage, type(exc).__name__, "".join(__import__("traceback").format_tb(exc.__traceback__)))
         raise
     finally:
         if context is not None:
@@ -525,7 +515,7 @@ def main(argv: list[str] | None = None) -> int:
             if not 0 <= args.meeting_index < len(config["meetings"]):
                 raise ConfigError("Meeting selection is invalid.")
             logger.info("Ручной запуск встречи №%d.", args.meeting_index + 1)
-            join_meeting(config, args.meeting_index)
+            join_meeting(config, args.meeting_index, manual=True)
             return 0
         if args.check:
             due = due_meeting_indices(config)
