@@ -180,15 +180,92 @@ def _write_check_output(due: bool, meeting_index: int | None) -> None:
         print("DUE" if due else "NOT_DUE")
 
 
+ZOOM_NAME_SELECTORS = [
+    "input#inputname",
+    "input[name='inputname']",
+    "input[placeholder*='name' i]",
+    "input[aria-label*='name' i]",
+    "input[autocomplete='name']",
+    "input[id*='name' i]",
+    "input[name*='name' i]",
+]
+ZOOM_BROWSER_JOIN_SELECTORS = [
+    "a:has-text('Join from your browser')",
+    "button:has-text('Join from your browser')",
+    "a:has-text('Join from browser')",
+    "button:has-text('Join from browser')",
+    "text=/join\\s+from\\s+(your\\s+)?browser/i",
+]
+ZOOM_APP_LAUNCH_MARKERS = [
+    "text=/Open Zoom Meetings|Open zoom\\.us|Launch Meeting/i",
+]
+ZOOM_CANCEL_SELECTORS = [
+    "button:has-text('Cancel')",
+    "a:has-text('Cancel')",
+    "text=/^\\s*Cancel\\s*$/i",
+]
+
+
 def _first_visible(page: Any, selectors: list[str]) -> Any | None:
-    for selector in selectors:
-        try:
-            locator = page.locator(selector).first
-            if locator.count() and locator.is_visible():
-                return locator
-        except Exception:
-            continue
+    scopes = [page]
+    try:
+        main_frame = getattr(page, "main_frame", None)
+        scopes.extend(frame for frame in page.frames if frame is not main_frame)
+    except Exception:
+        pass
+
+    for scope in scopes:
+        for selector in selectors:
+            try:
+                locator = scope.locator(selector).first
+                if locator.count() and locator.is_visible():
+                    return locator
+            except Exception:
+                continue
     return None
+
+
+def _wait_for_visible(context: Any, selectors: list[str], timeout_ms: int = 15000) -> tuple[Any | None, Any | None]:
+    """Wait for a visible control in any current tab or child frame."""
+    deadline = time.monotonic() + max(timeout_ms, 0) / 1000
+    while True:
+        try:
+            pages = list(context.pages)
+        except Exception:
+            pages = []
+
+        for candidate in reversed(pages):
+            locator = _first_visible(candidate, selectors)
+            if locator is not None:
+                return candidate, locator
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, None
+
+        wait_ms = min(250, max(1, int(remaining * 1000)))
+        if pages:
+            try:
+                pages[-1].wait_for_timeout(wait_ms)
+                continue
+            except Exception:
+                pass
+        time.sleep(wait_ms / 1000)
+
+
+def _dismiss_zoom_app_prompt(context: Any) -> bool:
+    """Click Cancel only when a Zoom application-launch prompt is visible."""
+    try:
+        pages = list(context.pages)
+    except Exception:
+        pages = []
+
+    for candidate in reversed(pages):
+        if _first_visible(candidate, ZOOM_APP_LAUNCH_MARKERS) is None:
+            continue
+        if _click_first(candidate, ZOOM_CANCEL_SELECTORS):
+            return True
+    return False
 
 
 def _click_first(page: Any, selectors: list[str], timeout_ms: int = 4000) -> bool:
@@ -256,48 +333,73 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
 
             stage = "opening meeting page"
             page.goto(meeting["zoom_url"], wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(500)
             print("Diagnostic: meeting page loaded.", flush=True)
 
-            stage = "opening browser join form"
-            browser_join_clicked = _click_first(
-                page,
-                [
-                    "a:has-text('Join from your browser')",
-                    "button:has-text('Join from your browser')",
-                    "text=/Join from your browser/i",
-                ],
+            if _dismiss_zoom_app_prompt(context):
+                print("Diagnostic: Zoom application prompt dismissed.", flush=True)
+
+            stage = "finding Zoom browser-join link or display-name form"
+            entry_page, _entry_locator = _wait_for_visible(
+                context,
+                ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
+                timeout_ms=15000,
             )
-            if browser_join_clicked:
-                print("Diagnostic: browser join link clicked.", flush=True)
+            if entry_page is None and _dismiss_zoom_app_prompt(context):
+                print("Diagnostic: Zoom application prompt dismissed.", flush=True)
+                entry_page, _entry_locator = _wait_for_visible(
+                    context,
+                    ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
+                    timeout_ms=15000,
+                )
+
+            if entry_page is None:
+                print(
+                    "Diagnostic: no browser-join link or display-name form appeared; "
+                    "browser joining may be disabled by host settings or meeting security.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise RuntimeError("Zoom browser joining is unavailable.")
+
+            if _first_visible(entry_page, ZOOM_NAME_SELECTORS) is not None:
+                name_page = entry_page
+                print("Diagnostic: display-name form is already available.", flush=True)
             else:
-                print("Diagnostic: browser join link not found; continuing.", flush=True)
-            page.wait_for_timeout(1000)
+                stage = "opening browser join form"
+                browser_join_clicked = _click_first(entry_page, ZOOM_BROWSER_JOIN_SELECTORS)
+                if not browser_join_clicked and _dismiss_zoom_app_prompt(context):
+                    print("Diagnostic: Zoom application prompt dismissed.", flush=True)
+                    join_page, _join_locator = _wait_for_visible(
+                        context,
+                        ZOOM_BROWSER_JOIN_SELECTORS,
+                        timeout_ms=15000,
+                    )
+                    if join_page is not None:
+                        browser_join_clicked = _click_first(join_page, ZOOM_BROWSER_JOIN_SELECTORS)
+                if not browser_join_clicked:
+                    raise RuntimeError("Zoom browser-join link could not be opened.")
+                print("Diagnostic: browser join link clicked.", flush=True)
+
+                stage = "waiting for display-name form"
+                name_page, _name_locator = _wait_for_visible(
+                    context,
+                    ZOOM_NAME_SELECTORS,
+                    timeout_ms=30000,
+                )
+                if name_page is None:
+                    raise RuntimeError("Zoom display-name form did not appear.")
 
             stage = "finding display-name field"
-            name_ok = _fill_first(
-                page,
-                [
-                    "input#inputname",
-                    "input[name='inputname']",
-                    "input[placeholder*='name' i]",
-                    "input[aria-label*='name' i]",
-                ],
-                meeting["display_name"],
-            )
-            print(
-                "Diagnostic: display-name field found."
-                if name_ok
-                else "Diagnostic: display-name field not found.",
-                flush=True,
-            )
+            name_ok = _fill_first(name_page, ZOOM_NAME_SELECTORS, meeting["display_name"])
             if not name_ok:
-                raise RuntimeError("Name field was not available.")
+                raise RuntimeError("Zoom display-name field could not be filled.")
+            print("Diagnostic: display-name field filled.", flush=True)
 
             if meeting["passcode"]:
                 stage = "finding and filling passcode field"
                 passcode_ok = _fill_first(
-                    page,
+                    name_page,
                     [
                         "input#inputpasscode",
                         "input[name='inputpasscode']",
@@ -315,10 +417,10 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
 
             stage = "submitting join form"
             join_clicked = _click_first(
-                page,
+                name_page,
                 [
                     "button:has-text('Join')",
-                    "button:has-text('.join')",
+                    "button:has-text('Join Meeting')",
                     "input[type='submit']",
                 ],
                 timeout_ms=10000,
@@ -340,10 +442,15 @@ def join_meeting(config: dict[str, Any], meeting_index: int) -> None:
                 "text=/Mute|Unmute/i",
             ]
             while time.monotonic() < join_deadline:
-                if _first_visible(page, state_selectors) is not None:
+                state_page, _state_locator = _wait_for_visible(
+                    context,
+                    state_selectors,
+                    timeout_ms=1000,
+                )
+                if state_page is not None:
+                    page = state_page
                     joined_or_waiting = True
                     break
-                page.wait_for_timeout(1000)
 
             if not joined_or_waiting:
                 raise RuntimeError("Meeting join could not be confirmed.")
