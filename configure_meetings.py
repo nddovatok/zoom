@@ -104,7 +104,7 @@ def main() -> int:
         upload_secret(config)
         if args.save_local:
             Path("config.json").write_text(
-                json.dumps(config, ensure_ascii=False, indent=2) + "\\n",
+                json.dumps(config, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
     except (ConfigError, OSError, RuntimeError, subprocess.CalledProcessError, KeyboardInterrupt):
