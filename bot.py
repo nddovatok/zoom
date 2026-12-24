@@ -367,7 +367,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
                 timeout_ms=15000,
             )
             if entry_page is None and _dismiss_zoom_app_prompt(context):
-                print("Diagnostic: Zoom application prompt dismissed.", flush=True)
+                logger.info("Закрыто предложение открыть приложение Zoom.")
                 entry_page, _entry_locator = _wait_for_visible(
                     context,
                     ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
