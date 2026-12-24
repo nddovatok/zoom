@@ -97,5 +97,88 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(due_meeting_indices(config, now), [0])
 
 
+class BrowserJoinHelperTests(unittest.TestCase):
+    class Locator:
+        def __init__(self, visible=True):
+            self.visible = visible
+            self.clicked = False
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 1
+
+        def is_visible(self):
+            return self.visible
+
+        def click(self, **_kwargs):
+            self.clicked = True
+
+    class Scope:
+        def __init__(self, selectors=None):
+            self.selectors = selectors or {}
+
+        def locator(self, selector):
+            return self.selectors.get(selector, BrowserJoinHelperTests.Locator(False))
+
+    class Page(Scope):
+        def __init__(self, selectors=None, frames=None):
+            super().__init__(selectors)
+            self.frames = frames or []
+            self.main_frame = None
+
+        def wait_for_timeout(self, _milliseconds):
+            pass
+
+    class Context:
+        def __init__(self, pages):
+            self.pages = pages
+
+    def test_wait_finds_delayed_name_form_in_another_tab(self):
+        from bot import ZOOM_NAME_SELECTORS, _wait_for_visible
+
+        name_locator = self.Locator()
+        first_page = self.Page()
+        popup_page = self.Page({ZOOM_NAME_SELECTORS[0]: name_locator})
+        context = self.Context([first_page, popup_page])
+
+        found_page, found_locator = _wait_for_visible(context, ZOOM_NAME_SELECTORS, timeout_ms=10)
+
+        self.assertIs(found_page, popup_page)
+        self.assertIs(found_locator, name_locator)
+
+    def test_wait_finds_name_form_inside_child_frame(self):
+        from bot import ZOOM_NAME_SELECTORS, _wait_for_visible
+
+        name_locator = self.Locator()
+        frame = self.Scope({ZOOM_NAME_SELECTORS[0]: name_locator})
+        page = self.Page(frames=[frame])
+
+        found_page, found_locator = _wait_for_visible(
+            self.Context([page]), ZOOM_NAME_SELECTORS, timeout_ms=10
+        )
+
+        self.assertIs(found_page, page)
+        self.assertIs(found_locator, name_locator)
+
+    def test_app_prompt_cancel_is_only_clicked_when_prompt_is_visible(self):
+        from bot import ZOOM_APP_LAUNCH_MARKERS, ZOOM_CANCEL_SELECTORS, _dismiss_zoom_app_prompt
+
+        cancel = self.Locator()
+        page_without_prompt = self.Page({ZOOM_CANCEL_SELECTORS[0]: cancel})
+        self.assertFalse(_dismiss_zoom_app_prompt(self.Context([page_without_prompt])))
+        self.assertFalse(cancel.clicked)
+
+        marker = self.Locator()
+        page_with_prompt = self.Page({
+            ZOOM_APP_LAUNCH_MARKERS[0]: marker,
+            ZOOM_CANCEL_SELECTORS[0]: cancel,
+        })
+        self.assertTrue(_dismiss_zoom_app_prompt(self.Context([page_with_prompt])))
+        self.assertTrue(cancel.clicked)
+
+
 if __name__ == "__main__":
     unittest.main()
