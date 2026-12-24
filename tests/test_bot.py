@@ -83,6 +83,92 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(due_meeting_indices(config, same_day), [0])
         self.assertEqual(due_meeting_indices(config, next_day), [])
 
+
+    def test_one_time_meeting_is_due_before_midnight_when_lead_window_crosses_day(self):
+        config = validate_config(
+            {
+                "timezone": "Europe/Kyiv",
+                "meetings": [
+                    {
+                        "zoom_url": "https://zoom.us/j/12345678901",
+                        "start": "2026-12-25 00:03",
+                        "duration_min": 45,
+                    }
+                ],
+            }
+        )
+        now = datetime(2026, 12, 24, 23, 59, tzinfo=ZoneInfo("Europe/Kyiv"))
+        self.assertEqual(due_meeting_indices(config, now), [0])
+
+    def test_one_time_meeting_is_due_after_midnight_during_grace_window(self):
+        config = validate_config(
+            {
+                "timezone": "Europe/Kyiv",
+                "meetings": [
+                    {
+                        "zoom_url": "https://zoom.us/j/12345678901",
+                        "start": "2026-12-24 23:58",
+                        "duration_min": 45,
+                    }
+                ],
+            }
+        )
+        now = datetime(2026, 12, 25, 0, 2, tzinfo=ZoneInfo("Europe/Kyiv"))
+        self.assertEqual(due_meeting_indices(config, now), [0])
+
+    def test_weekly_meeting_is_due_before_midnight_on_scheduled_weekday(self):
+        config = validate_config(
+            {
+                "timezone": "Europe/Kyiv",
+                "meetings": [
+                    {
+                        "zoom_url": "https://zoom.us/j/12345678901",
+                        "start": "00:03",
+                        "days": ["fri"],
+                    }
+                ],
+            }
+        )
+        now = datetime(2026, 12, 24, 23, 59, tzinfo=ZoneInfo("Europe/Kyiv"))
+        self.assertEqual(due_meeting_indices(config, now), [0])
+
+    def test_weekly_meeting_grace_window_can_cross_midnight(self):
+        config = validate_config(
+            {
+                "timezone": "Europe/Kyiv",
+                "meetings": [
+                    {
+                        "zoom_url": "https://zoom.us/j/12345678901",
+                        "start": "23:58",
+                        "days": ["thu"],
+                    }
+                ],
+            }
+        )
+        now = datetime(2026, 12, 25, 0, 2, tzinfo=ZoneInfo("Europe/Kyiv"))
+        self.assertEqual(due_meeting_indices(config, now), [0])
+
+    def test_scheduled_datetime_uses_previous_day_occurrence_after_midnight(self):
+        from bot import _scheduled_datetime
+
+        config = validate_config(
+            {
+                "timezone": "Europe/Kyiv",
+                "meetings": [
+                    {
+                        "zoom_url": "https://zoom.us/j/12345678901",
+                        "start": "23:58",
+                        "days": ["thu"],
+                    }
+                ],
+            }
+        )
+        now = datetime(2026, 12, 25, 0, 2, tzinfo=ZoneInfo("Europe/Kyiv"))
+        scheduled = _scheduled_datetime(config, config["meetings"][0], now)
+        self.assertEqual(scheduled.date().isoformat(), "2026-12-24")
+        self.assertEqual(scheduled.hour, 23)
+        self.assertEqual(scheduled.minute, 58)
+
     def test_multiple_meetings_can_have_separate_schedules(self):
         config = validate_config(
             {

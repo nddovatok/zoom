@@ -21,8 +21,10 @@ GitHub Actions logs and run metadata for public repositories are visible to the 
 ## Configure meetings
 
 1. Clone this repository and open a terminal in the repository directory.
-2. Install and authenticate GitHub CLI: `gh auth login`.
-3. Run `python configure_meetings.py`.
+2. Create and activate a virtual environment.
+3. Install dependencies: `python -m pip install -r requirements.txt`.
+4. Install and authenticate GitHub CLI: `gh auth login`.
+5. Run `python configure_meetings.py`.
 4. Enter each invitation URL at the hidden prompt. The URL is not echoed to the terminal.
 5. Choose either a recurring time (`HH:MM`) and weekdays, or a one-time date (`YYYY-MM-DD HH:MM`).
 6. Enter duration, join lead time, late-start grace period, and the Zoom display name. Display name and separate passcode are also entered through hidden prompts.
@@ -53,7 +55,7 @@ The time zone defaults to `Europe/Kyiv`. A recurring entry has this shape:
 
 For a one-time meeting, set `start` to a date and time such as `2027-01-12 09:00` and omit `days`. Keep this example redacted; never commit a real invite URL or passcode.
 
-The supported duration is 1–180 minutes. Join lead and grace periods are each limited to 0–15 minutes. Up to 100 meetings can be stored in one secret, subject to GitHub's secret size limit.
+The supported duration is 1–180 minutes. Join lead and grace periods are each limited to 0–15 minutes. Because the workflow checks every five minutes, use a combined lead-plus-grace window of at least five minutes so a poll can land inside the window. Up to 100 meetings can be stored in one secret, subject to GitHub's secret size limit.
 
 ## Automation behavior
 
