@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
@@ -38,6 +39,9 @@ AUTH_LAST_CHECK = 0.0
 
 JOB_LOCK = threading.RLock()
 JOB_ACTIVE = False
+RUNTIME_LOCK = threading.RLock()
+RUNTIME_STATE: dict[str, str] = {"status": "checking", "message": "Подготовка компонентов приложения…"}
+
 JOB_STATE: dict[str, object] = {
     "status": "idle", "phase": "Ожидание", "message": "Заполните параметры конференции.",
     "progress": 0, "updated": time.time(),
@@ -103,7 +107,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 
 <script>
 const token="__TOKEN__", $=id=>document.getElementById(id);
-let allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false;
+let allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{"Content-Type":"application/json","X-Local-Token":token,...(options.headers||{})}});let d={};try{d=await r.json();}catch(_){}if(!r.ok)throw Error(d.message||d.error||("HTTP "+r.status));return d;}
 function note(id,text,bad=false){$(id).textContent=text;$(id).className="notice"+(bad?" bad":"");}
@@ -150,12 +154,13 @@ function collectConfig(){
 }
 async function refreshAuth(){
  try{
-  const d=await api("/api/auth/status");ghInstalled=d.gh_installed;authenticated=d.authenticated;
+  const d=await api("/api/auth/status");ghInstalled=d.gh_installed;authenticated=d.authenticated;runtimeReady=!!d.runtime_ready;
+  $("appStatus").textContent=d.runtime_message||"Подготовка среды…";$("appStatus").className="pill "+(runtimeReady?"good":(d.runtime_status==="error"?"bad":""));
   $("authStatus").textContent=d.message;$("authStatus").className="pill "+(authenticated?"good":(!ghInstalled?"bad":""));
   $("repoName").textContent=d.repo?"Репозиторий: "+d.repo:"";$("authMessage").textContent=d.detail||"";
   $("loginButton").disabled=authenticated||!ghInstalled||d.state==="authorizing";$("loginButton").textContent=authenticated?"GitHub авторизован":(d.state==="authorizing"?"Ожидается подтверждение…":"Авторизовать через GitHub");
   $("installGh").classList.toggle("hidden",ghInstalled);$("deviceBox").classList.toggle("hidden",!d.device_code);$("deviceCode").textContent=d.device_code||"";
-  $("submitButton").disabled=!authenticated||jobRunning;
+  $("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;
   if(!ghInstalled)note("authNotice","Установите GitHub CLI по ссылке выше и перезапустите панель.",true);
   else if(d.state==="authorizing")note("authNotice","Подтвердите вход в браузере. Одноразовый код показан выше.");
   else if(authenticated)note("authNotice","Существующая сессия GitHub CLI будет использована повторно.");
@@ -229,23 +234,30 @@ def _repo_name(env: dict[str, str]) -> str:
 
 def auth_status(force: bool = False) -> dict[str, object]:
     global AUTH_LAST_CHECK
+    with RUNTIME_LOCK:
+        runtime = dict(RUNTIME_STATE)
     if not _gh_path():
         return {"gh_installed": False, "authenticated": False, "state": "missing_cli",
                 "message": "GitHub CLI не найден",
                 "detail": "Установите GitHub CLI с официального сайта и перезапустите приложение.",
-                "device_code": "", "repo": ""}
+                "device_code": "", "repo": "", "runtime_ready": runtime["status"] == "ready",
+                "runtime_status": runtime["status"], "runtime_message": runtime["message"]}
     with AUTH_LOCK:
         process, state, checked_at = AUTH_PROCESS, dict(AUTH_STATE), AUTH_LAST_CHECK
     if process is not None and process.poll() is None:
         return {"gh_installed": True, "authenticated": False, "state": "authorizing",
                 "message": "Ожидается вход в GitHub", "detail": str(state.get("message", "")),
-                "device_code": str(state.get("device_code", "")), "repo": ""}
+                "device_code": str(state.get("device_code", "")), "repo": "",
+                "runtime_ready": runtime["status"] == "ready", "runtime_status": runtime["status"],
+                "runtime_message": runtime["message"]}
     if not force and state.get("state") == "authenticated" and time.monotonic() - checked_at < 30:
         env = _safe_auth_env()
         return {"gh_installed": True, "authenticated": True, "state": "authenticated",
                 "message": "GitHub CLI авторизован",
                 "detail": str(state.get("message", "Существующая сессия будет использована.")),
-                "device_code": "", "repo": str(state.get("repo", "")) or _repo_name(env)}
+                "device_code": "", "repo": str(state.get("repo", "")) or _repo_name(env),
+                "runtime_ready": runtime["status"] == "ready", "runtime_status": runtime["status"],
+                "runtime_message": runtime["message"]}
     env = _safe_auth_env()
     authenticated = _run_auth_status(env)
     repo = _repo_name(env) if authenticated else ""
@@ -255,7 +267,9 @@ def auth_status(force: bool = False) -> dict[str, object]:
     return {"gh_installed": True, "authenticated": authenticated,
             "state": "authenticated" if authenticated else "unauthenticated",
             "message": "GitHub CLI авторизован" if authenticated else "Требуется авторизация GitHub CLI",
-            "detail": detail, "device_code": "", "repo": repo}
+            "detail": detail, "device_code": "", "repo": repo,
+            "runtime_ready": runtime["status"] == "ready", "runtime_status": runtime["status"],
+            "runtime_message": runtime["message"]}
 
 
 def _cleanup_temporary_auth() -> None:
@@ -418,6 +432,9 @@ def _job_worker(config: dict[str, object], launch_index: int) -> None:
     global JOB_ACTIVE
     env = _safe_auth_env()
     try:
+        with RUNTIME_LOCK:
+            if RUNTIME_STATE["status"] != "ready":
+                raise RuntimeError("Рабочее окружение ещё не готово. Дождитесь завершения подготовки.")
         _set_job(status="saving", phase="Проверка GitHub",
                  message="Проверяется доступ к репозиторию GitHub…", progress=10)
         gh = _gh_path()
@@ -479,6 +496,51 @@ def _job_worker(config: dict[str, object], launch_index: int) -> None:
         with JOB_LOCK:
             JOB_ACTIVE = False
             JOB_STATE["updated"] = time.time()
+
+
+def _prepare_runtime() -> None:
+    """Install Python requirements and Playwright Chromium when absent."""
+    with RUNTIME_LOCK:
+        RUNTIME_STATE.update(status="checking", message="Проверка Python-зависимостей…")
+    try:
+        missing = importlib.util.find_spec("playwright") is None or importlib.util.find_spec("tzdata") is None
+        if missing:
+            logger.info("Установка недостающих Python-зависимостей из requirements.txt.")
+            with RUNTIME_LOCK:
+                RUNTIME_STATE.update(status="installing", message="Установка Python-зависимостей…")
+            result = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")],
+                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=300, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode != 0:
+                raise RuntimeError("Не удалось установить Python-зависимости.")
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as playwright:
+            chromium_path = Path(playwright.chromium.executable_path)
+        if not chromium_path.is_file():
+            logger.info("Подготовка браузера Chromium для Playwright.")
+            with RUNTIME_LOCK:
+                RUNTIME_STATE.update(status="installing", message="Загрузка браузера Chromium…")
+            result = subprocess.run(
+                [sys.executable, "-m", "playwright", "install", "chromium"],
+                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=600, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode != 0:
+                raise RuntimeError("Не удалось установить браузер Chromium.")
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                raise RuntimeError("Файл браузера Chromium не найден.")
+        with RUNTIME_LOCK:
+            RUNTIME_STATE.update(status="ready", message="Рабочее окружение готово")
+        logger.info("Python-зависимости и браузер Chromium готовы.")
+    except Exception as exc:
+        with RUNTIME_LOCK:
+            RUNTIME_STATE.update(status="error", message="Не удалось подготовить среду. Проверьте интернет и права установки.")
+        logger.error("Подготовка рабочего окружения завершилась ошибкой (%s).", type(exc).__name__)
 
 
 def log_entries() -> list[dict[str, str]]:
@@ -626,6 +688,7 @@ def main() -> None:
     server = ThreadingHTTPServer((HOST, 0), Handler)
     server.daemon_threads = True
     PORT = int(server.server_address[1])
+    threading.Thread(target=_prepare_runtime, daemon=True).start()
     url = "http://" + HOST + ":" + str(PORT) + "/"
     logger.info("Локальная панель запущена на 127.0.0.1.")
     try:
