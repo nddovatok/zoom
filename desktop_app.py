@@ -72,7 +72,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 .toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.toolbar input[type=search]{flex:1;min-width:170px}footer{color:var(--muted);font-size:12px;padding:8px 2px}
 @media(max-width:700px){main{padding:20px 12px}.panel{padding:14px}.grid{grid-template-columns:1fr}.field.full{grid-column:auto}.entry{grid-template-columns:1fr;gap:2px}.logs{max-height:45vh}}
 </style></head><body><main>
-<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p></div><span class="pill" id="appStatus">Локальная панель</span></header>
+<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p></div><div class="auth-row"><span class="pill" id="appStatus">Подготовка среды…</span><button class="subtle hidden" id="retryRuntime" type="button">Повторить подготовку</button></div></header>
 
 <section class="panel">
 <div class="panel-head"><div><h2>1. Параметры конференции</h2><p class="muted">Поля соответствуют текущей конфигурации скрипта.</p></div><button class="subtle" id="addMeeting" type="button">＋ Добавить встречу</button></div>
@@ -167,6 +167,7 @@ async function refreshAuth(){
  }catch(e){note("authNotice","Не удалось проверить авторизацию: "+e.message,true);}
 }
 $("loginButton").onclick=async()=>{ $("loginButton").disabled=true;note("authNotice","Запускается авторизация GitHub CLI…");try{const d=await api("/api/auth/login",{method:"POST",body:JSON.stringify({remember:$("remember").checked})});note("authNotice",d.message);refreshAuth();}catch(e){note("authNotice",e.message,true);$("loginButton").disabled=false;}};
+$("retryRuntime").onclick=async()=>{try{await api("/api/runtime/retry",{method:"POST",body:"{}"});note("authNotice","Повторная подготовка среды запущена.");refreshAuth();}catch(e){note("authNotice",e.message,true);}};
 async function refreshJob(){try{const d=await api("/api/state");jobRunning=!!d.active;$("jobTitle").textContent=d.phase;$("jobMessage").textContent=d.message;$("jobPercent").textContent=d.progress+"%";$("progress").style.width=d.progress+"%";$("submitButton").disabled=!authenticated||jobRunning;if(d.status==="failed")note("submitNotice",d.message,true);if(d.status==="completed")note("submitNotice",d.message);}catch(e){$("jobMessage").textContent="Не удалось получить состояние: "+e.message;}}
 $("submitButton").onclick=async()=>{let body;try{body=collectConfig();}catch(e){note("submitNotice",e.message,true);return;}const b=$("submitButton");b.disabled=true;note("submitNotice","Проверка параметров и сохранение в GitHub…");try{const d=await api("/api/submit",{method:"POST",body:JSON.stringify(body)});note("submitNotice",d.message);$("meetings").querySelectorAll(".zoom-url,.passcode").forEach(x=>x.value="");refreshJob();refreshAuth();}catch(e){note("submitNotice",e.message,true);b.disabled=!authenticated;}};
 $("addMeeting").onclick=addMeeting;$("level").onchange=renderLogs;$("search").oninput=renderLogs;$("refreshLogs").onclick=refreshLogs;$("copyAll").onclick=()=>copyLogs(allEntries);$("copyFiltered").onclick=()=>copyLogs(filteredEntries());
@@ -543,6 +544,14 @@ def _prepare_runtime() -> None:
         logger.error("Подготовка рабочего окружения завершилась ошибкой (%s).", type(exc).__name__)
 
 
+def retry_runtime_preparation() -> None:
+    with RUNTIME_LOCK:
+        if RUNTIME_STATE["status"] in {"checking", "installing"}:
+            return
+        RUNTIME_STATE.update(status="checking", message="Повторная подготовка компонентов…")
+    threading.Thread(target=_prepare_runtime, daemon=True).start()
+
+
 def log_entries() -> list[dict[str, str]]:
     if not LOG_FILE.exists():
         return []
@@ -673,6 +682,10 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=_job_worker, args=(config, launch_index), daemon=True).start()
             self._json({"ok": True, "message": "Параметры приняты. Сохранение и подключение начались."}, 202)
             return
+        if path == "/api/runtime/retry":
+            retry_runtime_preparation()
+            self._json({"ok": True})
+            return
         if path == "/api/clear":
             logger.info("Пользователь очистил отображение журнала; файл сохранён.")
             self._json({"ok": True})
@@ -701,6 +714,10 @@ def main() -> None:
         logger.info("Остановка локальной панели.")
     finally:
         server.server_close()
+        with AUTH_LOCK:
+            process = AUTH_PROCESS
+        if process is not None and process.poll() is None:
+            process.terminate()
         _cleanup_temporary_auth()
 
 
