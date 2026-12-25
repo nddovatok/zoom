@@ -31,6 +31,8 @@ MAX_REQUEST_BYTES = 60_000
 MAX_SECRET_BYTES = 48_000
 DEVICE_URL = "https://github.com/login/device"
 DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b")
+APP_BUILD = "2026.12.25.2"
+DEFAULT_REPOSITORY = "nddovatok/zoom"
 LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (\w+) *\| (.*)$")
 
 AUTH_LOCK = threading.RLock()
@@ -75,7 +77,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 .toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.toolbar input[type=search]{flex:1;min-width:170px}footer{color:var(--muted);font-size:12px;padding:8px 2px}
 @media(max-width:700px){main{padding:20px 12px}.panel{padding:14px}.grid{grid-template-columns:1fr}.field.full{grid-column:auto}.entry{grid-template-columns:1fr;gap:2px}.logs{max-height:45vh}}
 </style></head><body><main>
-<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p></div><div class="auth-row"><span class="pill" id="appStatus">Подготовка среды…</span><button class="subtle hidden" id="retryRuntime" type="button">Повторить подготовку</button></div></header>
+<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p><p class="muted" style="font-size:12px;margin:0">Сборка: __APP_BUILD__</p></div><div class="auth-row"><span class="pill" id="appStatus">Подготовка среды…</span><button class="subtle hidden" id="retryRuntime" type="button">Повторить подготовку</button></div></header>
 
 <section class="panel">
 <div class="panel-head"><div><h2>1. Параметры конференции</h2><p class="muted">Поля соответствуют текущей конфигурации скрипта.</p></div><button class="subtle" id="addMeeting" type="button">＋ Добавить встречу</button></div>
@@ -111,9 +113,9 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 </main>
 
 <script>
-const token="__TOKEN__", $=id=>document.getElementById(id);
+const token="__TOKEN__", defaultRepository="__DEFAULT_REPOSITORY__", $=id=>document.getElementById(id);
 let lastJobUpdate=0,allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
-try{$("repository").value=localStorage.getItem("zoomAttendance.repository")||"";}catch(_){}
+try{$("repository").value=localStorage.getItem("zoomAttendance.repository")||defaultRepository;}catch(_){$("repository").value=defaultRepository;}
 $("repository").addEventListener("change",()=>{try{localStorage.setItem("zoomAttendance.repository",$("repository").value.trim());}catch(_){}});
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{"Content-Type":"application/json","X-Local-Token":token,...(options.headers||{})}});let d={};try{d=await r.json();}catch(_){}if(!r.ok)throw Error(d.message||d.error||("HTTP "+r.status));return d;}
@@ -182,9 +184,9 @@ function collectConfig(){
 async function refreshAuth(){
  try{
   const d=await api("/api/auth/status");ghInstalled=d.gh_installed;authenticated=d.authenticated;runtimeReady=!!d.runtime_ready;
-  $("appStatus").textContent=d.runtime_message||"Подготовка среды…";$("appStatus").className="pill "+(runtimeReady?"good":(d.runtime_status==="error"?"bad":""));
+  $("appStatus").textContent=d.runtime_message||"Подготовка среды…";$("appStatus").className="pill "+(runtimeReady?"good":(d.runtime_status==="error"?"bad":""));$("retryRuntime").classList.toggle("hidden",d.runtime_status!=="error");
   $("authStatus").textContent=d.message;$("authStatus").className="pill "+(authenticated?"good":(!ghInstalled?"bad":""));
-  if(d.repo&&!$("repository").value.trim()){$("repository").value=d.repo;try{localStorage.setItem("zoomAttendance.repository",d.repo);}catch(_){}}
+  if(d.repo&&(!$("repository").value.trim()||$("repository").value.trim()===defaultRepository)){$("repository").value=d.repo;try{localStorage.setItem("zoomAttendance.repository",d.repo);}catch(_){}}
   $("repoName").textContent=d.repo?"Автоматически определён: "+d.repo:($("repository").value.trim()?"Будет использован указанный репозиторий.":"Репозиторий пока не определён — укажите owner/name.");$("authMessage").textContent=d.detail||"";
   $("loginButton").disabled=authenticated||!ghInstalled||d.state==="authorizing";$("loginButton").textContent=authenticated?"GitHub авторизован":(d.state==="authorizing"?"Ожидается подтверждение…":"Авторизовать через GitHub");
   $("installGh").classList.toggle("hidden",ghInstalled);$("deviceBox").classList.toggle("hidden",!d.device_code);$("deviceCode").textContent=d.device_code||"";
@@ -663,7 +665,7 @@ def validate_submission(data: object) -> tuple[dict[str, object], int]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ZoomAttendanceLocal"
+    server_version = "ZoomAttendanceLocal/" + APP_BUILD
     sys_version = ""
 
     def _json(self, payload: object, status: int = 200) -> None:
@@ -692,7 +694,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/":
-            page = HTML.replace("__TOKEN__", TOKEN).encode("utf-8")
+            page = (HTML.replace("__TOKEN__", TOKEN)
+                    .replace("__APP_BUILD__", APP_BUILD)
+                    .replace("__DEFAULT_REPOSITORY__", DEFAULT_REPOSITORY)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -793,15 +797,15 @@ def main() -> None:
         # available between launches (localStorage is scoped by origin).
         server = ThreadingHTTPServer((HOST, 8765), Handler)
     except OSError:
-        logger.warning("Порт 8765 занят; используется другой свободный локальный порт.")
+        logger.warning("Порт 8765 занят другим экземпляром; открывается отдельная панель на свободном порту.")
         server = ThreadingHTTPServer((HOST, 0), Handler)
     server.daemon_threads = True
     PORT = int(server.server_address[1])
     threading.Thread(target=_prepare_runtime, daemon=True).start()
     url = "http://" + HOST + ":" + str(PORT) + "/"
-    logger.info("Локальная панель запущена на 127.0.0.1.")
+    logger.info("Локальная панель запущена (сборка %s): %s", APP_BUILD, url)
     try:
-        webbrowser.open(url)
+        webbrowser.open(url, new=2)
     except Exception:
         logger.warning("Не удалось автоматически открыть браузер. Адрес панели: %s", url)
     try:
