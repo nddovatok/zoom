@@ -82,7 +82,9 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 </section>
 
 <section class="panel">
-<h2>2. Авторизация GitHub CLI</h2><div class="auth-row"><span class="pill" id="authStatus">Проверка…</span><span class="muted" id="repoName"></span></div>
+<h2>2. Авторизация GitHub CLI</h2>
+<div class="grid"><div class="field full"><label for="repository">Репозиторий GitHub (владелец/название)</label><input id="repository" type="text" maxlength="140" autocomplete="off" placeholder="например, nddovatok/zoom"><span class="help">Определяется автоматически из Git-клона. Если проект открыт из ZIP или папки без .git, укажите владельца и название репозитория вручную.</span></div></div>
+<div class="auth-row"><span class="pill" id="authStatus">Проверка…</span><span class="muted" id="repoName"></span></div>
 <p class="muted" id="authMessage">Приложение проверит сохранённую сессию gh. Повторный вход при действующей авторизации не нужен.</p>
 <label class="checkline"><input id="remember" type="checkbox" checked> Запомнить новый вход на этом компьютере</label>
 <p class="help">Без флажка новая сессия будет временной и удалится после сохранения расписания. Существующую авторизацию приложение не удаляет.</p>
@@ -108,6 +110,8 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 <script>
 const token="__TOKEN__", $=id=>document.getElementById(id);
 let allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
+try{$("repository").value=localStorage.getItem("zoomAttendance.repository")||"";}catch(_){}
+$("repository").addEventListener("change",()=>{try{localStorage.setItem("zoomAttendance.repository",$("repository").value.trim());}catch(_){}});
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{"Content-Type":"application/json","X-Local-Token":token,...(options.headers||{})}});let d={};try{d=await r.json();}catch(_){}if(!r.ok)throw Error(d.message||d.error||("HTTP "+r.status));return d;}
 function note(id,text,bad=false){$(id).textContent=text;$(id).className="notice"+(bad?" bad":"");}
@@ -152,14 +156,16 @@ function collectConfig(){
   return {zoom_url:c.querySelector(".zoom-url").value.trim(),start:once?(date+" "+time):time,days:once?[]:days,duration_min:duration,join_lead_min:lead,join_grace_min:grace,display_name:c.querySelector(".display-name").value.trim()||"Guest",passcode:c.querySelector(".passcode").value};
  });
  const choice=document.querySelector('input[name="launchMeeting"]:checked');if(!choice)throw Error("Выберите встречу для немедленного подключения.");
- return {config:{timezone:timezone,meetings:meetings},launch_index:Number(choice.value)};
+ const repository=$("repository").value.trim();if(repository&&!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(repository))throw Error("Укажите GitHub-репозиторий в формате владелец/название.");
+ return {config:{timezone:timezone,meetings:meetings},launch_index:Number(choice.value),repository:repository};
 }
 async function refreshAuth(){
  try{
   const d=await api("/api/auth/status");ghInstalled=d.gh_installed;authenticated=d.authenticated;runtimeReady=!!d.runtime_ready;
   $("appStatus").textContent=d.runtime_message||"Подготовка среды…";$("appStatus").className="pill "+(runtimeReady?"good":(d.runtime_status==="error"?"bad":""));
   $("authStatus").textContent=d.message;$("authStatus").className="pill "+(authenticated?"good":(!ghInstalled?"bad":""));
-  $("repoName").textContent=d.repo?"Репозиторий: "+d.repo:"";$("authMessage").textContent=d.detail||"";
+  if(d.repo&&!$("repository").value.trim()){$("repository").value=d.repo;try{localStorage.setItem("zoomAttendance.repository",d.repo);}catch(_){}}
+  $("repoName").textContent=d.repo?"Автоматически определён: "+d.repo:($("repository").value.trim()?"Будет использован указанный репозиторий.":"Репозиторий пока не определён — укажите owner/name.");$("authMessage").textContent=d.detail||"";
   $("loginButton").disabled=authenticated||!ghInstalled||d.state==="authorizing";$("loginButton").textContent=authenticated?"GitHub авторизован":(d.state==="authorizing"?"Ожидается подтверждение…":"Авторизовать через GitHub");
   $("installGh").classList.toggle("hidden",ghInstalled);$("deviceBox").classList.toggle("hidden",!d.device_code);$("deviceCode").textContent=d.device_code||"";
   $("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;
@@ -170,8 +176,8 @@ async function refreshAuth(){
 }
 $("loginButton").onclick=async()=>{ $("loginButton").disabled=true;note("authNotice","Запускается авторизация GitHub CLI…");try{const d=await api("/api/auth/login",{method:"POST",body:JSON.stringify({remember:$("remember").checked})});note("authNotice",d.message);refreshAuth();}catch(e){note("authNotice",e.message,true);$("loginButton").disabled=false;}};
 $("retryRuntime").onclick=async()=>{try{await api("/api/runtime/retry",{method:"POST",body:"{}"});note("authNotice","Повторная подготовка среды запущена.");refreshAuth();}catch(e){note("authNotice",e.message,true);}};
-async function refreshJob(){try{const d=await api("/api/state");jobRunning=!!d.active;$("jobTitle").textContent=d.phase;$("jobMessage").textContent=d.message;$("jobPercent").textContent=d.progress+"%";$("progress").style.width=d.progress+"%";$("submitButton").disabled=!authenticated||jobRunning;if(d.status==="failed")note("submitNotice",d.message,true);if(d.status==="completed")note("submitNotice",d.message);}catch(e){$("jobMessage").textContent="Не удалось получить состояние: "+e.message;}}
-$("submitButton").onclick=async()=>{let body;try{body=collectConfig();}catch(e){note("submitNotice",e.message,true);return;}const b=$("submitButton");b.disabled=true;note("submitNotice","Проверка параметров и сохранение в GitHub…");try{const d=await api("/api/submit",{method:"POST",body:JSON.stringify(body)});note("submitNotice",d.message);$("meetings").querySelectorAll(".zoom-url,.passcode").forEach(x=>x.value="");refreshJob();refreshAuth();}catch(e){note("submitNotice",e.message,true);b.disabled=!authenticated;}};
+async function refreshJob(){try{const d=await api("/api/state");jobRunning=!!d.active;$("jobTitle").textContent=d.phase;$("jobMessage").textContent=d.message;$("jobPercent").textContent=d.progress+"%";$("progress").style.width=d.progress+"%";$("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;if(d.status==="failed")note("submitNotice",d.message,true);if(d.status==="completed")note("submitNotice",d.message);}catch(e){$("jobMessage").textContent="Не удалось получить состояние: "+e.message;}}
+$("submitButton").onclick=async()=>{let body;try{body=collectConfig();}catch(e){note("submitNotice",e.message,true);return;}const b=$("submitButton");b.disabled=true;note("submitNotice","Проверка параметров и сохранение в GitHub…");try{const d=await api("/api/submit",{method:"POST",body:JSON.stringify(body)});note("submitNotice",d.message);$("meetings").querySelectorAll(".zoom-url,.passcode").forEach(x=>x.value="");refreshJob();refreshAuth();}catch(e){note("submitNotice",e.message,true);b.disabled=!authenticated||!runtimeReady;}};
 $("addMeeting").onclick=addMeeting;$("level").onchange=renderLogs;$("search").oninput=renderLogs;$("refreshLogs").onclick=refreshLogs;$("copyAll").onclick=()=>copyLogs(allEntries);$("copyFiltered").onclick=()=>copyLogs(filteredEntries());
 $("clearView").onclick=async()=>{hiddenBefore=Date.now();allEntries=[];renderLogs();try{await api("/api/clear",{method:"POST",body:"{}"});note("logNotice","Отображение очищено; файл журнала не удалён.");}catch(e){note("logNotice",e.message,true);}};
 function filteredEntries(){const q=$("search").value.toLowerCase(),lv=$("level").value;return allEntries.filter(e=>(lv==="ALL"||e.level===lv)&&(!q||e.raw.toLowerCase().includes(q)));}
@@ -398,12 +404,40 @@ def start_authentication(remember: bool) -> dict[str, object]:
     return {"state": "authorizing", "message": "Откройте окно подтверждения GitHub и завершите вход."}
 
 
+
+GITHUB_REPOSITORY_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+)
+
+
+def validate_repository(value: object) -> str:
+    """Validate an optional owner/name target supplied by the local UI."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("Укажите GitHub-репозиторий в формате владелец/название.")
+    repository = value.strip()
+    if not repository:
+        return ""
+    if len(repository) > 140 or not GITHUB_REPOSITORY_RE.fullmatch(repository):
+        raise ValueError("Укажите GitHub-репозиторий в формате владелец/название.")
+    return repository
+
+
+def _repo_view_command(gh: str, repository: str = "") -> list[str]:
+    command = [gh, "repo", "view"]
+    if repository:
+        command.append(repository)
+    command.extend(["--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+    return command
+
+
 def _friendly_gh_error(stderr: str) -> str:
     value = (stderr or "").lower()
     if "403" in value or "resource not accessible" in value or "permission" in value:
         return "У выбранной учётной записи недостаточно прав для управления Actions secrets этого репозитория."
     if "not a git repository" in value or "could not determine repository" in value or "no repository" in value:
-        return "Не удалось определить репозиторий проекта. Убедитесь, что приложение запущено из клона GitHub-репозитория."
+        return "Не удалось автоматически определить репозиторий. Укажите его в интерфейсе в формате владелец/название."
     if "not found" in value or "404" in value:
         return "Репозиторий не найден или у текущей учётной записи нет к нему доступа."
     return "GitHub CLI не смог сохранить расписание. Проверьте подключение, авторизацию и права на Actions secrets."
@@ -438,31 +472,35 @@ if not any(isinstance(handler, _UiProgressHandler) for handler in logger.handler
     logger.addHandler(_UiProgressHandler())
 
 
-def _job_worker(config: dict[str, object], launch_index: int) -> None:
+def _job_worker(config: dict[str, object], launch_index: int, repository_hint: str = "") -> None:
     global JOB_ACTIVE
     env = _safe_auth_env()
+    stage = "Проверка рабочего окружения"
     try:
         with RUNTIME_LOCK:
             if RUNTIME_STATE["status"] != "ready":
                 raise RuntimeError("Рабочее окружение ещё не готово. Дождитесь завершения подготовки.")
+        stage = "Проверка авторизации GitHub CLI"
         _set_job(status="saving", phase="Проверка GitHub",
                  message="Проверяется доступ к репозиторию GitHub…", progress=10)
         gh = _gh_path()
         if not gh or not _run_auth_status(env):
             raise RuntimeError("GitHub CLI не авторизован. Выполните вход через раздел GitHub.")
+        stage = "Определение GitHub-репозитория"
         repo_result = subprocess.run(
-            [gh, "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            _repo_view_command(gh, repository_hint),
             cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         repo = repo_result.stdout.strip()
-        if repo_result.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        if repo_result.returncode != 0 or not GITHUB_REPOSITORY_RE.fullmatch(repo):
             raise RuntimeError(_friendly_gh_error(repo_result.stderr))
         secret = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
         if len(secret.encode("utf-8")) > MAX_SECRET_BYTES:
             raise ValueError("Размер конфигурации превышает лимит GitHub secret (48 КБ).")
+        stage = "Сохранение GitHub Actions secret"
         _set_job(status="saving", phase="Сохранение расписания",
                  message="Сохраняется расписание в GitHub Actions secret…", progress=28)
         saved = subprocess.run(
@@ -477,6 +515,7 @@ def _job_worker(config: dict[str, object], launch_index: int) -> None:
         logger.info("Расписание из %d встреч сохранено в GitHub Actions secret репозитория %s.",
                     len(config["meetings"]), repo)
         _cleanup_temporary_auth()
+        stage = "Подключение к Zoom"
         _set_job(status="connecting", phase="Подключение к Zoom",
                  message="Расписание сохранено. Запускается браузер и выполняется вход в выбранную встречу…",
                  progress=42)
@@ -489,18 +528,23 @@ def _job_worker(config: dict[str, object], launch_index: int) -> None:
         message = str(exc)
         safe_messages = (
             "GitHub CLI не авторизован", "GitHub CLI не смог сохранить", "недостаточно прав",
-            "Репозиторий не найден", "Не удалось определить репозиторий", "Размер конфигурации",
+            "Репозиторий не найден", "Не удалось автоматически определить репозиторий",
+            "Размер конфигурации",
         )
         if not any(part in message for part in safe_messages):
             message = "Операция не выполнена. Откройте журнал для диагностических сведений."
         _set_job(status="failed", phase="Ошибка", message=message, progress=100)
-        logger.error("Сохранение конфигурации или запуск завершились ошибкой (%s).", type(exc).__name__)
+        logger.error("Операция завершилась ошибкой на этапе «%s» (%s): %s",
+                     stage, type(exc).__name__, message)
         _cleanup_temporary_auth()
     except Exception as exc:
         _set_job(status="failed", phase="Ошибка подключения",
                  message="Не удалось подключиться к конференции. Проверьте журнал и параметры встречи.",
                  progress=100)
-        logger.error("Необработанная ошибка задачи (%s).", type(exc).__name__)
+        import traceback
+        safe_stack = "".join(traceback.format_tb(exc.__traceback__))
+        logger.error("Необработанная ошибка на этапе «%s» (%s). Стек вызовов:\\n%s",
+                     stage, type(exc).__name__, safe_stack)
         _cleanup_temporary_auth()
     finally:
         with JOB_LOCK:
@@ -673,6 +717,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/submit":
             try:
                 config, launch_index = validate_submission(data)
+                repository_hint = validate_repository(data.get("repository", "") if isinstance(data, dict) else "")
             except ValueError as exc:
                 self._json({"error": str(exc)}, 400)
                 return
@@ -688,7 +733,7 @@ class Handler(BaseHTTPRequestHandler):
                                  message="Параметры проверены. Начинается сохранение расписания…",
                                  progress=5, updated=time.time())
             logger.info("Пользователь отправил конфигурацию через локальный интерфейс; значения полей не журналируются.")
-            threading.Thread(target=_job_worker, args=(config, launch_index), daemon=True).start()
+            threading.Thread(target=_job_worker, args=(config, launch_index, repository_hint), daemon=True).start()
             self._json({"ok": True, "message": "Параметры приняты. Сохранение и подключение начались."}, 202)
             return
         if path == "/api/runtime/retry":
@@ -707,7 +752,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     global PORT
-    server = ThreadingHTTPServer((HOST, 0), Handler)
+    try:
+        # A stable port keeps the browser's non-sensitive repository preference
+        # available between launches (localStorage is scoped by origin).
+        server = ThreadingHTTPServer((HOST, 8765), Handler)
+    except OSError:
+        logger.warning("Порт 8765 занят; используется другой свободный локальный порт.")
+        server = ThreadingHTTPServer((HOST, 0), Handler)
     server.daemon_threads = True
     PORT = int(server.server_address[1])
     threading.Thread(target=_prepare_runtime, daemon=True).start()

@@ -6,7 +6,13 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import desktop_app
-from desktop_app import DEVICE_CODE_RE, _friendly_gh_error, validate_submission
+from desktop_app import (
+    DEVICE_CODE_RE,
+    _friendly_gh_error,
+    _repo_view_command,
+    validate_repository,
+    validate_submission,
+)
 
 
 class DesktopSubmissionTests(unittest.TestCase):
@@ -74,6 +80,32 @@ class DesktopSubmissionTests(unittest.TestCase):
         self.assertNotIn(secret, message)
 
 
+    def test_repository_name_is_optional_when_git_auto_detection_is_available(self):
+        self.assertEqual(validate_repository(""), "")
+
+    def test_repository_name_accepts_owner_and_name(self):
+        self.assertEqual(validate_repository("nddovatok/zoom"), "nddovatok/zoom")
+
+    def test_repository_name_rejects_url_or_invalid_format(self):
+        for value in ("https://github.com/nddovatok/zoom", "owner", "../zoom", "owner/name/extra"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    validate_repository(value)
+
+    def test_gh_repo_view_uses_explicit_repository_when_provided(self):
+        command = _repo_view_command("gh.exe", "nddovatok/zoom")
+        self.assertEqual(command[:4], ["gh.exe", "repo", "view", "nddovatok/zoom"])
+        self.assertEqual(command[-4:], ["--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+
+    def test_gh_repo_view_can_still_auto_detect_repository(self):
+        command = _repo_view_command("gh.exe")
+        self.assertEqual(command, ["gh.exe", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+
+    def test_missing_git_metadata_points_user_to_repository_field(self):
+        message = _friendly_gh_error("fatal: not a git repository")
+        self.assertIn("в интерфейсе", message)
+        self.assertIn("владелец/название", message)
+
 
 class LocalDashboardTests(unittest.TestCase):
     @classmethod
@@ -94,6 +126,8 @@ class LocalDashboardTests(unittest.TestCase):
         with urlopen(self.base_url + "/", timeout=3) as response:
             body = response.read().decode("utf-8")
         self.assertIn("Параметры конференции", body)
+        self.assertIn('id="repository"', body)
+        self.assertIn("владелец/название", body)
         self.assertIn("Авторизовать через GitHub", body)
         self.assertIn("Сохранить расписание и подключиться сейчас", body)
 
