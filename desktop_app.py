@@ -274,12 +274,16 @@ def auth_status(force: bool = False) -> dict[str, object]:
 
 
 def _cleanup_temporary_auth() -> None:
-    global AUTH_TEMP, AUTH_ENV
+    global AUTH_TEMP, AUTH_ENV, AUTH_LAST_CHECK
     with AUTH_LOCK:
         temp = AUTH_TEMP
         AUTH_TEMP = None
         if temp is not None:
             AUTH_ENV = None
+            AUTH_STATE.update(state="unauthenticated",
+                              message="Временная сессия GitHub CLI завершена.",
+                              device_code="", repo="")
+            AUTH_LAST_CHECK = time.monotonic()
     if temp is not None:
         try:
             temp.cleanup()
