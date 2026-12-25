@@ -29,7 +29,7 @@ The application validates the fields, writes the complete meeting list to the re
 
 **Important:** Each submission replaces the entire `ZOOM_MEETINGS_JSON` secret. Add every meeting you want to keep in the automation schedule before saving. GitHub does not let the application read the value of an existing secret back, so it cannot pre-fill the prior schedule.
 
-The target repository is determined from the checked-out project folder through `gh repo view`. The authenticated GitHub account must have permission to manage Actions secrets in that repository. If the secret update fails, the interface shows a safe error explanation without printing the invitation URL or passcode.
+The target repository is detected automatically when the app is launched from a Git clone. If you use a ZIP download or a folder without Git metadata, enter the repository as `owner/name` in the GitHub section of the interface (for example, `nddovatok/zoom`). The non-sensitive repository name is remembered by the browser for later launches. The authenticated GitHub account must have permission to manage Actions secrets in that repository. If the secret update fails, the interface shows a safe error explanation without printing the invitation URL or passcode.
 
 ## Privacy and security
 

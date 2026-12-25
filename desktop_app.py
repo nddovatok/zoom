@@ -752,7 +752,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     global PORT
-    server = ThreadingHTTPServer((HOST, 0), Handler)
+    try:
+        # A stable port keeps the browser's non-sensitive repository preference
+        # available between launches (localStorage is scoped by origin).
+        server = ThreadingHTTPServer((HOST, 8765), Handler)
+    except OSError:
+        logger.warning("Порт 8765 занят; используется другой свободный локальный порт.")
+        server = ThreadingHTTPServer((HOST, 0), Handler)
     server.daemon_threads = True
     PORT = int(server.server_address[1])
     threading.Thread(target=_prepare_runtime, daemon=True).start()

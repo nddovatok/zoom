@@ -126,6 +126,8 @@ class LocalDashboardTests(unittest.TestCase):
         with urlopen(self.base_url + "/", timeout=3) as response:
             body = response.read().decode("utf-8")
         self.assertIn("Параметры конференции", body)
+        self.assertIn('id="repository"', body)
+        self.assertIn("владелец/название", body)
         self.assertIn("Авторизовать через GitHub", body)
         self.assertIn("Сохранить расписание и подключиться сейчас", body)
 
