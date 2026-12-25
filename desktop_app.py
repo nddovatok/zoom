@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +20,7 @@ from urllib.parse import urlparse
 
 from app_logging import LOG_FILE, configure_logging
 from bot import ConfigError, join_meeting, validate_config
+from invitation import InvitationError, parse_invitation
 
 ROOT = Path(__file__).resolve().parent
 logger = configure_logging()
@@ -29,6 +31,7 @@ MAX_REQUEST_BYTES = 60_000
 MAX_SECRET_BYTES = 48_000
 DEVICE_URL = "https://github.com/login/device"
 DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b")
+LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (\w+) *\| (.*)$")
 
 AUTH_LOCK = threading.RLock()
 AUTH_ENV: dict[str, str] | None = None
@@ -57,8 +60,8 @@ main{max-width:1120px;margin:auto;padding:30px 20px 48px}h1{font-size:clamp(25px
 header,.panel-head,.status-line{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}header{margin-bottom:22px}.pill{display:inline-flex;border:1px solid var(--line);border-radius:30px;padding:6px 11px;color:var(--muted);font-size:13px}.pill.good{color:var(--green);border-color:#276b58}.pill.bad{color:var(--red);border-color:#714044}
 .panel{background:rgba(19,29,50,.96);border:1px solid var(--line);border-radius:16px;padding:20px;margin:17px 0;box-shadow:0 12px 36px #0003}.panel-head{align-items:start;margin-bottom:10px}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}.field{display:flex;flex-direction:column;gap:5px;min-width:0}.field.full{grid-column:1/-1}
-label{font-size:13px;color:#cbd5e8}input,select,button{font:inherit;border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:#0c1528;color:var(--text);min-height:42px;max-width:100%}
-input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}input[type=checkbox],input[type=radio]{min-height:0;width:16px;height:16px;accent-color:var(--accent);vertical-align:middle;margin:0 7px 0 0}
+label{font-size:13px;color:#cbd5e8}input,select,textarea,button{font:inherit;border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:#0c1528;color:var(--text);min-height:42px;max-width:100%}
+input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}input[type=checkbox],input[type=radio]{min-height:0;width:16px;height:16px;accent-color:var(--accent);vertical-align:middle;margin:0 7px 0 0}
 button{cursor:pointer;background:#1b2b49}button:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:wait}button.primary{background:#3156a6;border-color:#5278d4}button.subtle{background:transparent}button.danger{color:#ffb0b0}
 .help{font-size:12px;color:var(--muted)}.notice{min-height:22px;color:var(--green);margin-top:9px;font-size:13px}.notice.bad{color:var(--red)}
 .warning{padding:12px 14px;border:1px solid #66532d;background:#2b2418;border-radius:10px;color:#ead49a;font-size:13px;margin-top:15px}
@@ -68,7 +71,7 @@ button{cursor:pointer;background:#1b2b49}button:hover{border-color:var(--accent)
 .auth-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.device-code{font:700 25px/1.3 Consolas,monospace;letter-spacing:3px;padding:10px 14px;background:#0a1325;border:1px dashed var(--accent);border-radius:10px;display:inline-block;margin:8px 0}
 a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;overflow:hidden;margin:12px 0}.progress{height:100%;width:0;background:linear-gradient(90deg,#5378d8,#5bc6a3);transition:width .3s}
 .logs{margin-top:12px;max-height:36vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#080e1b}.entry{display:grid;grid-template-columns:155px 78px 1fr;gap:10px;padding:8px 12px;border-bottom:1px solid #1c2940;font:12px/1.45 Consolas,monospace;overflow-wrap:anywhere}.entry:last-child{border-bottom:0}
-.time{color:#8495b3}.level{font-weight:bold}.INFO{color:#78b5ff}.WARNING{color:var(--yellow)}.ERROR,.CRITICAL{color:var(--red)}.DEBUG{color:#9ba7bb}.empty{padding:28px;text-align:center;color:var(--muted)}
+.entry>span:last-child{white-space:pre-wrap}.time{color:#8495b3}.level{font-weight:bold}.INFO{color:#78b5ff}.WARNING{color:var(--yellow)}.ERROR,.CRITICAL{color:var(--red)}.DEBUG{color:#9ba7bb}.empty{padding:28px;text-align:center;color:var(--muted)}
 .toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.toolbar input[type=search]{flex:1;min-width:170px}footer{color:var(--muted);font-size:12px;padding:8px 2px}
 @media(max-width:700px){main{padding:20px 12px}.panel{padding:14px}.grid{grid-template-columns:1fr}.field.full{grid-column:auto}.entry{grid-template-columns:1fr;gap:2px}.logs{max-height:45vh}}
 </style></head><body><main>
@@ -109,7 +112,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 
 <script>
 const token="__TOKEN__", $=id=>document.getElementById(id);
-let allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
+let lastJobUpdate=0,allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
 try{$("repository").value=localStorage.getItem("zoomAttendance.repository")||"";}catch(_){}
 $("repository").addEventListener("change",()=>{try{localStorage.setItem("zoomAttendance.repository",$("repository").value.trim());}catch(_){}});
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
@@ -120,6 +123,7 @@ function addMeeting(){
  const id=meetingSerial++,card=document.createElement("div");card.className="meeting-card";card.dataset.id=id;
  card.innerHTML='<div class="meeting-card-head"><h3 class="meeting-title">Встреча</h3><button type="button" class="danger remove-meeting">Удалить</button></div>'+
  '<div class="grid">'+
+ '<div class="field full"><label>Приглашение Zoom — вставьте текст целиком (необязательно)</label><textarea class="invitation" rows="3" maxlength="10000" autocomplete="off" spellcheck="false" placeholder="… is inviting you to a scheduled Zoom meeting."></textarea><span class="help">Ссылка, код доступа, дата и время заполнятся автоматически. Текст не сохраняется и не попадает в журнал.</span><div class="notice invitation-notice" role="status"></div></div>'+
  '<div class="field full"><label>Ссылка-приглашение Zoom</label><input class="zoom-url" type="password" maxlength="2048" autocomplete="off" required placeholder="https://zoom.us/j/..."><span class="help">HTTPS-ссылка с домена zoom.us, zoom.com или zoomgov.com.</span><button type="button" class="subtle show-url">Показать ссылку</button></div>'+
  '<div class="field full"><div class="mode"><label><input type="radio" class="weekly-mode" name="mode-'+id+'" checked> Повторяющаяся встреча</label><label><input type="radio" class="once-mode" name="mode-'+id+'"> Однократная встреча</label></div></div>'+
  '<div class="field weekly-fields"><label>Время начала</label><input class="weekly-time" type="time" required></div>'+
@@ -137,7 +141,23 @@ function addMeeting(){
  card.querySelector(".weekly-mode").onchange=()=>toggleMode(card);card.querySelector(".once-mode").onchange=()=>toggleMode(card);
  card.querySelector(".show-url").onclick=()=>{const x=card.querySelector(".zoom-url");x.type=x.type==="password"?"text":"password";card.querySelector(".show-url").textContent=x.type==="password"?"Показать ссылку":"Скрыть ссылку";};
  card.querySelector(".show-pass").onclick=()=>{const x=card.querySelector(".passcode");x.type=x.type==="password"?"text":"password";card.querySelector(".show-pass").textContent=x.type==="password"?"Показать код":"Скрыть код";};
+ const invite=card.querySelector(".invitation");let timer=0;
+ invite.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{if(invite.value.trim())readInvitation(card,invite.value);},400);};
+ card.querySelector(".zoom-url").onpaste=e=>{const text=(e.clipboardData||window.clipboardData).getData("text");if(/\n/.test(text.trim())){e.preventDefault();readInvitation(card,text);}};
  updateMeetingLabels();toggleMode(card);
+}
+function cardNote(card,text,bad){const x=card.querySelector(".invitation-notice");x.textContent=text;x.className="notice invitation-notice"+(bad?" bad":"");}
+async function readInvitation(card,text){
+ try{
+  const d=(await api("/api/invitation",{method:"POST",body:JSON.stringify({text:text,timezone:$("timezone").value.trim()})})).invitation;
+  card.querySelector(".zoom-url").value=d.zoom_url;card.querySelector(".passcode").value=d.passcode;
+  const parts=d.start.split(" ");
+  if(d.start){card.querySelector(".once-mode").checked=true;card.querySelector(".once-date").value=parts[0];card.querySelector(".once-time").value=parts[1];}
+  else{card.querySelector(".once-date").value="";card.querySelector(".once-time").value="";card.querySelector(".weekly-time").value="";}
+  toggleMode(card);card.querySelector(".invitation").value="";
+  const summary="Приглашение распознано"+(d.topic?": «"+d.topic+"»":"")+(d.start?". Начало: "+d.start+" ("+$("timezone").value.trim()+")":"")+".";
+  cardNote(card,[summary].concat(d.warnings).join(" "),d.warnings.length>0);
+ }catch(e){cardNote(card,e.message,true);}
 }
 function updateMeetingLabels(){const cards=[...$("meetings").querySelectorAll(".meeting-card")];cards.forEach((c,i)=>{c.querySelector(".meeting-title").textContent="Встреча "+(i+1);c.querySelector(".launch-choice").value=String(i);});if(cards.length&&!cards.some(c=>c.querySelector(".launch-choice").checked))cards[0].querySelector(".launch-choice").checked=true;}
 function toggleMode(card){const once=card.querySelector(".once-mode").checked;card.querySelectorAll(".weekly-fields").forEach(x=>x.classList.toggle("hidden",once));card.querySelectorAll(".once-fields").forEach(x=>x.classList.toggle("hidden",!once));card.querySelector(".weekly-time").required=!once;card.querySelector(".once-date").required=once;card.querySelector(".once-time").required=once;}
@@ -176,7 +196,7 @@ async function refreshAuth(){
 }
 $("loginButton").onclick=async()=>{ $("loginButton").disabled=true;note("authNotice","Запускается авторизация GitHub CLI…");try{const d=await api("/api/auth/login",{method:"POST",body:JSON.stringify({remember:$("remember").checked})});note("authNotice",d.message);refreshAuth();}catch(e){note("authNotice",e.message,true);$("loginButton").disabled=false;}};
 $("retryRuntime").onclick=async()=>{try{await api("/api/runtime/retry",{method:"POST",body:"{}"});note("authNotice","Повторная подготовка среды запущена.");refreshAuth();}catch(e){note("authNotice",e.message,true);}};
-async function refreshJob(){try{const d=await api("/api/state");jobRunning=!!d.active;$("jobTitle").textContent=d.phase;$("jobMessage").textContent=d.message;$("jobPercent").textContent=d.progress+"%";$("progress").style.width=d.progress+"%";$("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;if(d.status==="failed")note("submitNotice",d.message,true);if(d.status==="completed")note("submitNotice",d.message);}catch(e){$("jobMessage").textContent="Не удалось получить состояние: "+e.message;}}
+async function refreshJob(){try{const d=await api("/api/state");jobRunning=!!d.active;$("jobTitle").textContent=d.phase;$("jobMessage").textContent=d.message;$("jobPercent").textContent=d.progress+"%";$("progress").style.width=d.progress+"%";$("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;if(d.updated!==lastJobUpdate){lastJobUpdate=d.updated;if(d.status==="failed")note("submitNotice",d.message,true);if(d.status==="completed")note("submitNotice",d.message);}}catch(e){$("jobMessage").textContent="Не удалось получить состояние: "+e.message;}}
 $("submitButton").onclick=async()=>{let body;try{body=collectConfig();}catch(e){note("submitNotice",e.message,true);return;}const b=$("submitButton");b.disabled=true;note("submitNotice","Проверка параметров и сохранение в GitHub…");try{const d=await api("/api/submit",{method:"POST",body:JSON.stringify(body)});note("submitNotice",d.message);$("meetings").querySelectorAll(".zoom-url,.passcode").forEach(x=>x.value="");refreshJob();refreshAuth();}catch(e){note("submitNotice",e.message,true);b.disabled=!authenticated||!runtimeReady;}};
 $("addMeeting").onclick=addMeeting;$("level").onchange=renderLogs;$("search").oninput=renderLogs;$("refreshLogs").onclick=refreshLogs;$("copyAll").onclick=()=>copyLogs(allEntries);$("copyFiltered").onclick=()=>copyLogs(filteredEntries());
 $("clearView").onclick=async()=>{hiddenBefore=Date.now();allEntries=[];renderLogs();try{await api("/api/clear",{method:"POST",body:"{}"});note("logNotice","Отображение очищено; файл журнала не удалён.");}catch(e){note("logNotice",e.message,true);}};
@@ -529,7 +549,7 @@ def _job_worker(config: dict[str, object], launch_index: int, repository_hint: s
         safe_messages = (
             "GitHub CLI не авторизован", "GitHub CLI не смог сохранить", "недостаточно прав",
             "Репозиторий не найден", "Не удалось автоматически определить репозиторий",
-            "Размер конфигурации",
+            "Размер конфигурации", "Рабочее окружение",
         )
         if not any(part in message for part in safe_messages):
             message = "Операция не выполнена. Откройте журнал для диагностических сведений."
@@ -541,9 +561,8 @@ def _job_worker(config: dict[str, object], launch_index: int, repository_hint: s
         _set_job(status="failed", phase="Ошибка подключения",
                  message="Не удалось подключиться к конференции. Проверьте журнал и параметры встречи.",
                  progress=100)
-        import traceback
         safe_stack = "".join(traceback.format_tb(exc.__traceback__))
-        logger.error("Необработанная ошибка на этапе «%s» (%s). Стек вызовов:\\n%s",
+        logger.error("Необработанная ошибка на этапе «%s» (%s). Стек вызовов:\n%s",
                      stage, type(exc).__name__, safe_stack)
         _cleanup_temporary_auth()
     finally:
@@ -612,11 +631,16 @@ def log_entries() -> list[dict[str, str]]:
         lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]
     except OSError:
         return []
-    result = []
+    result: list[dict[str, str]] = []
     for line in lines:
-        parts = line.split(" | ", 2)
-        if len(parts) == 3:
-            result.append({"time": parts[0], "level": parts[1].strip(), "message": parts[2], "raw": line})
+        match = LOG_LINE_RE.match(line)
+        if match:
+            time_text, level, message = match.groups()
+            result.append({"time": time_text, "level": level, "message": message, "raw": line})
+        elif result:
+            # A traceback line belongs to the record above and shares its time and level.
+            result[-1]["message"] += "\n" + line
+            result[-1]["raw"] += "\n" + line
         else:
             result.append({"time": "", "level": "INFO", "message": line, "raw": line})
     return result
@@ -707,6 +731,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "Некорректный запрос."}, 400)
             return
         path = urlparse(self.path).path
+        if path == "/api/invitation":
+            # Nothing from the request is logged: an invitation holds the link and passcode.
+            payload = data if isinstance(data, dict) else {}
+            try:
+                invitation = parse_invitation(
+                    payload.get("text"), target_timezone=payload.get("timezone") or "Europe/Kyiv"
+                )
+            except InvitationError as exc:
+                self._json({"error": str(exc)}, 400)
+                return
+            self._json({"invitation": invitation.to_dict()})
+            return
         if path == "/api/auth/login":
             remember = isinstance(data, dict) and data.get("remember") is True
             try:

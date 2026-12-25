@@ -285,12 +285,16 @@ class BrowserJoinHelperTests(unittest.TestCase):
         self.assertTrue(_dismiss_zoom_app_prompt(self.Context([page_with_prompt])))
         self.assertTrue(cancel.clicked)
 
-    def test_web_client_url_keeps_host_and_query(self):
+    def test_web_client_url_uses_the_web_client_host_and_keeps_the_query(self):
         from bot import _web_client_url
 
         self.assertEqual(
             _web_client_url("https://us02web.zoom.us/j/12345678901?pwd=abc#x"),
-            "https://us02web.zoom.us/wc/join/12345678901?pwd=abc",
+            "https://app.zoom.us/wc/12345678901/join?pwd=abc",
+        )
+        self.assertEqual(
+            _web_client_url("https://agency.zoomgov.com/j/12345678901"),
+            "https://agency.zoomgov.com/wc/join/12345678901",
         )
 
     def test_web_client_url_is_not_guessed_for_other_links(self):

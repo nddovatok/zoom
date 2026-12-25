@@ -1,7 +1,10 @@
 import json
+import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -141,6 +144,44 @@ class LocalDashboardTests(unittest.TestCase):
             data = json.loads(response.read().decode("utf-8"))
         self.assertIn("status", data)
         self.assertIn("active", data)
+
+
+    def _post_invitation(self, text):
+        return Request(
+            self.base_url + "/api/invitation",
+            data=json.dumps({"text": text, "timezone": "Europe/Kyiv"}).encode("utf-8"),
+            headers={"X-Local-Token": desktop_app.TOKEN, "Content-Type": "application/json"},
+        )
+
+    def test_invitation_endpoint_reads_the_link_without_logging_it(self):
+        with mock.patch.object(desktop_app.logger, "handle") as handled:
+            text = "Join https://zoom.us/j/12345678901?pwd=SECRET_NOT_FOR_LOGS\nPasscode: Ab12Cd"
+            with urlopen(self._post_invitation(text), timeout=3) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(data["invitation"]["passcode"], "Ab12Cd")
+        handled.assert_not_called()
+
+    def test_invitation_endpoint_returns_a_readable_error(self):
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(self._post_invitation("hello"), timeout=3)
+        self.assertEqual(caught.exception.code, 400)
+        self.assertIn("не похоже на приглашение", json.loads(caught.exception.read())["error"])
+
+
+class LogViewTests(unittest.TestCase):
+    def test_traceback_lines_stay_with_their_record(self):
+        text = (
+            "2026-12-25 03:00:06 | ERROR    | failed\n"
+            "  def f(a: str | None = None) -> str | None:\n"
+            "2026-12-25 03:00:07 | INFO     | next\n"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "zoom.log"
+            log.write_text(text, encoding="utf-8")
+            with mock.patch.object(desktop_app, "LOG_FILE", log):
+                entries = desktop_app.log_entries()
+        self.assertEqual([entry["level"] for entry in entries], ["ERROR", "INFO"])
+        self.assertIn("def f(", entries[0]["message"])
 
 
 if __name__ == "__main__":

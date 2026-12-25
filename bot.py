@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+import traceback
 from contextlib import ExitStack
 from datetime import datetime, time as clock_time, timedelta
 from pathlib import Path
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 WEEKDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+WEEKDAYS_INV = {value: key for key, value in WEEKDAYS.items()}
 ZOOM_HOSTS = ("zoom.us", "zoom.com", "zoomgov.com")
 MAX_MEETINGS = 100
 MAX_DURATION_MIN = 180
@@ -185,9 +187,6 @@ def due_meeting_indices(config: dict[str, Any], now: datetime | None = None) -> 
     return matches
 
 
-WEEKDAYS_INV = {value: key for key, value in WEEKDAYS.items()}
-
-
 def _write_check_output(due: bool, meeting_index: int | None) -> None:
     output_path = os.environ.get("GITHUB_OUTPUT")
     if output_path:
@@ -199,7 +198,10 @@ def _write_check_output(due: bool, meeting_index: int | None) -> None:
         print("DUE" if due else "NOT_DUE")
 
 
+ENTRY_TIMEOUT_MS = 15000
+STATE_TIMEOUT_S = 180
 ZOOM_NAME_SELECTORS = [
+    "input#input-for-name",
     "input#inputname",
     "input[name='inputname']",
     "input[placeholder*='name' i]",
@@ -228,12 +230,33 @@ ZOOM_LAUNCH_SELECTORS = [
     "a:has-text('Launch Meeting')",
     "[role='button']:has-text('Launch Meeting')",
 ]
+ZOOM_PASSCODE_SELECTORS = [
+    "input#input-for-pwd",
+    "input#inputpasscode",
+    "input[name='inputpasscode']",
+    "input[type='password']",
+    "input[placeholder*='passcode' i]",
+]
+ZOOM_JOIN_BUTTON_SELECTORS = [
+    # The web client wraps the label in a <span>, so button:text-is('Join') does not match it.
+    "button.preview-join-button",
+    "button[aria-label='Join']",
+    "button:has-text('Join Meeting')",
+    "button:text-is('Join')",
+    "input[type='submit']",
+]
+ZOOM_NO_MEDIA_SELECTORS = ["text=Continue without microphone and camera"]
+ZOOM_STATE_SELECTORS = [
+    "button[aria-label*='Leave' i]",
+    "button:has-text('Leave')",
+    "text=/Waiting for the host|Please wait for the host|Waiting Room|host will let you in/i",
+]
 # Fixed labels only: page text itself is never logged.
 ZOOM_PAGE_PROBLEMS = [
     ("ссылка или идентификатор встречи недействительны", ["text=/meeting link is invalid|invalid meeting id|meeting ID is not valid/i"]),
     ("требуется вход в учётную запись Zoom", ["text=/sign in to join|authorized attendees/i"]),
     ("требуется регистрация", ["text=/(meeting|webinar) registration/i"]),
-    ("есть проверка CAPTCHA", ["iframe[src*='captcha' i]", "text=/verify you are (a )?human/i"]),
+    ("есть проверка CAPTCHA", ["iframe[src*='/bframe']", "text=/verify you are (a )?human/i"]),
     ("показаны условия использования, требующие согласия", ["button:has-text('I Agree')"]),
     ("браузер не поддерживается", ["text=/browser is not supported|unsupported browser/i"]),
     ("неверный код доступа", ["text=/(wrong|incorrect) (meeting )?passcode|passcode (is )?(wrong|incorrect)/i"]),
@@ -246,7 +269,10 @@ def _web_client_url(url: str) -> str | None:
     match = re.fullmatch(r"/j/(\d{9,12})/?", parsed.path)
     if match is None:
         return None
-    return urlunsplit(("https", parsed.netloc, f"/wc/join/{match.group(1)}", parsed.query, ""))
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host.endswith("zoomgov.com"):
+        return urlunsplit(("https", parsed.netloc, f"/wc/join/{match.group(1)}", parsed.query, ""))
+    return urlunsplit(("https", "app.zoom.us", f"/wc/{match.group(1)}/join", parsed.query, ""))
 
 
 def _first_visible(page: Any, selectors: list[str]) -> Any | None:
@@ -333,6 +359,25 @@ def _fill_first(page: Any, selectors: list[str], value: str) -> bool:
         return False
 
 
+def _dismiss_media_prompt(context: Any) -> None:
+    """Close the camera/microphone dialog of the web client if it is shown."""
+    page, _locator = _wait_for_visible(context, ZOOM_NO_MEDIA_SELECTORS, timeout_ms=0)
+    if page is not None and _click_first(page, ZOOM_NO_MEDIA_SELECTORS, timeout_ms=2000):
+        logger.info("Закрыт запрос камеры и микрофона: вход без них.")
+
+
+def _click_join(context: Any, page: Any, timeout_s: float = 15) -> bool:
+    """Click the join button, clearing the media dialog that can appear at any moment."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        _dismiss_media_prompt(context)
+        if _click_first(page, ZOOM_JOIN_BUTTON_SELECTORS, timeout_ms=1000):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        page.wait_for_timeout(250)
+
+
 def _log_page_problems(context: Any) -> None:
     try:
         pages = list(context.pages)
@@ -412,14 +457,14 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
             entry_page, _entry_locator = _wait_for_visible(
                 context,
                 ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
-                timeout_ms=15000,
+                timeout_ms=ENTRY_TIMEOUT_MS,
             )
             if entry_page is None and _dismiss_zoom_app_prompt(context):
                 logger.info("Закрыто предложение открыть приложение Zoom.")
                 entry_page, _entry_locator = _wait_for_visible(
                     context,
                     ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
-                    timeout_ms=15000,
+                    timeout_ms=ENTRY_TIMEOUT_MS,
                 )
 
             if entry_page is None:
@@ -431,7 +476,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
                     entry_page, _entry_locator = _wait_for_visible(
                         context,
                         ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
-                        timeout_ms=15000,
+                        timeout_ms=ENTRY_TIMEOUT_MS,
                     )
 
             web_client_url = _web_client_url(meeting["zoom_url"])
@@ -483,67 +528,49 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
                 raise RuntimeError("Zoom display-name field could not be filled.")
             logger.info("Поле имени участника заполнено.")
 
-            passcode_selectors = [
-                "input#inputpasscode",
-                "input[name='inputpasscode']",
-                "input[type='password']",
-                "input[placeholder*='passcode' i]",
-            ]
             passcode_filled = False
             if meeting["passcode"]:
                 stage = "finding and filling passcode field"
                 passcode_filled = _fill_first(
-                    name_page, passcode_selectors, meeting["passcode"]
+                    name_page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]
                 )
                 logger.info("Поле кода доступа заполнено." if passcode_filled else "Отдельное поле кода доступа пока не отображается.")
 
-            join_button_selectors = [
-                "button:has-text('Join Meeting')",
-                "button:text-is('Join')",
-                "input[type='submit']",
-            ]
             stage = "submitting join form"
-            join_clicked = _click_first(
-                name_page, join_button_selectors, timeout_ms=10000
-            )
-            if not join_clicked:
+            if not _click_join(context, name_page):
                 raise RuntimeError("Zoom join button could not be clicked.")
             logger.info("Кнопка входа нажата.")
 
-            if meeting["passcode"] and not passcode_filled:
-                stage = "waiting for separate passcode prompt"
-                passcode_page, _passcode_locator = _wait_for_visible(
-                    context, passcode_selectors, timeout_ms=15000
-                )
-                if passcode_page is None or not _fill_first(
-                    passcode_page, passcode_selectors, meeting["passcode"]
-                ):
-                    raise RuntimeError("Zoom separate passcode prompt did not appear.")
-                stage = "submitting separate passcode"
-                if not _click_first(
-                    passcode_page, join_button_selectors, timeout_ms=10000
-                ):
-                    raise RuntimeError("Zoom passcode submission button could not be clicked.")
-                logger.info("Отдельный код доступа отправлен.")
-
+            passcode_pending = bool(meeting["passcode"]) and not passcode_filled
             stage = "waiting for meeting or waiting room"
             joined_or_waiting = False
-            join_deadline = time.monotonic() + 180
-            state_selectors = [
-                "button[aria-label*='Leave' i]",
-                "button:has-text('Leave')",
-                "text=/Waiting for the host|Please wait for the host|Waiting Room/i",
-            ]
+            join_deadline = time.monotonic() + STATE_TIMEOUT_S
             while time.monotonic() < join_deadline:
                 state_page, _state_locator = _wait_for_visible(
                     context,
-                    state_selectors,
+                    ZOOM_STATE_SELECTORS,
                     timeout_ms=1000,
                 )
                 if state_page is not None:
                     page = state_page
                     joined_or_waiting = True
                     break
+                _dismiss_media_prompt(context)
+                if not passcode_pending:
+                    continue
+                passcode_page, _passcode_locator = _wait_for_visible(
+                    context, ZOOM_PASSCODE_SELECTORS, timeout_ms=0
+                )
+                if passcode_page is None:
+                    continue
+                stage = "submitting separate passcode"
+                if not _fill_first(passcode_page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]):
+                    raise RuntimeError("Zoom passcode field could not be filled.")
+                if not _click_join(context, passcode_page):
+                    raise RuntimeError("Zoom passcode submission button could not be clicked.")
+                passcode_pending = False
+                logger.info("Отдельный код доступа отправлен.")
+                stage = "waiting for meeting or waiting room"
 
             if not joined_or_waiting:
                 raise RuntimeError("Meeting join could not be confirmed.")
@@ -560,7 +587,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
         network_error = re.search(r"net::ERR_[A-Z_]+", str(exc))
         if network_error:
             logger.error("Код сетевой ошибки браузера: %s.", network_error.group(0))
-        logger.error("Ошибка на этапе «%s» (%s).\n%s", stage, type(exc).__name__, "".join(__import__("traceback").format_tb(exc.__traceback__)))
+        logger.error("Ошибка на этапе «%s» (%s).\n%s", stage, type(exc).__name__, "".join(traceback.format_tb(exc.__traceback__)))
         raise
 
 
