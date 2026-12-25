@@ -1,0 +1,113 @@
+import json
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import desktop_app
+from desktop_app import DEVICE_CODE_RE, _friendly_gh_error, validate_submission
+
+
+class DesktopSubmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {
+            "timezone": "Europe/Kyiv",
+            "meetings": [
+                {
+                    "zoom_url": "https://zoom.us/j/12345678901?pwd=SECRET_NOT_FOR_LOGS",
+                    "start": "09:30",
+                    "days": ["mon", "wed"],
+                    "duration_min": 50,
+                    "join_lead_min": 5,
+                    "join_grace_min": 5,
+                    "display_name": "Guest",
+                    "passcode": "",
+                }
+            ],
+        }
+
+    def test_valid_submission_normalizes_config_and_selected_index(self):
+        config, selected = validate_submission({"config": self.config, "launch_index": 0})
+        self.assertEqual(config["timezone"], "Europe/Kyiv")
+        self.assertEqual(config["meetings"][0]["start"], "09:30")
+        self.assertEqual(selected, 0)
+
+    def test_one_time_meeting_is_accepted(self):
+        config = {
+            "timezone": "Europe/Kyiv",
+            "meetings": [
+                {
+                    "zoom_url": "https://zoom.us/j/12345678901",
+                    "start": "2027-01-12 09:30",
+                    "days": [],
+                    "duration_min": 60,
+                }
+            ],
+        }
+        normalized, selected = validate_submission({"config": config, "launch_index": 0})
+        self.assertEqual(normalized["meetings"][0]["days"], [])
+        self.assertEqual(selected, 0)
+
+    def test_invalid_url_is_reported_without_echoing_secret(self):
+        config = dict(self.config)
+        config["meetings"] = [dict(self.config["meetings"][0], zoom_url="https://evil.example/SECRET")]
+        with self.assertRaises(ValueError) as ctx:
+            validate_submission({"config": config, "launch_index": 0})
+        self.assertNotIn("SECRET", str(ctx.exception))
+
+    def test_invalid_selected_index_is_rejected(self):
+        with self.assertRaises(ValueError):
+            validate_submission({"config": self.config, "launch_index": True})
+        with self.assertRaises(ValueError):
+            validate_submission({"config": self.config, "launch_index": 9})
+
+    def test_device_code_parser_matches_cli_device_code(self):
+        match = DEVICE_CODE_RE.search("First copy your one-time code: AB12-CD34")
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(0), "AB12-CD34")
+
+    def test_github_permission_error_is_sanitized(self):
+        secret = "do-not-print-this-token"
+        message = _friendly_gh_error("HTTP 403: resource not accessible " + secret)
+        self.assertIn("недостаточно прав", message)
+        self.assertNotIn(secret, message)
+
+
+
+class LocalDashboardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), desktop_app.Handler)
+        desktop_app.PORT = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base_url = "http://127.0.0.1:" + str(desktop_app.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=3)
+
+    def test_dashboard_page_renders_without_local_config_file(self):
+        with urlopen(self.base_url + "/", timeout=3) as response:
+            body = response.read().decode("utf-8")
+        self.assertIn("Параметры конференции", body)
+        self.assertIn("Авторизовать через GitHub", body)
+        self.assertIn("Сохранить расписание и подключиться сейчас", body)
+
+    def test_private_api_rejects_missing_local_token(self):
+        with self.assertRaises(HTTPError):
+            urlopen(self.base_url + "/api/state", timeout=3)
+
+    def test_private_api_returns_job_state_with_local_token(self):
+        request = Request(self.base_url + "/api/state", headers={"X-Local-Token": desktop_app.TOKEN})
+        with urlopen(request, timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertIn("status", data)
+        self.assertIn("active", data)
+
+
+if __name__ == "__main__":
+    unittest.main()

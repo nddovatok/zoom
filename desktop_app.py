@@ -1,90 +1,734 @@
 from __future__ import annotations
-import json, logging, os, secrets, subprocess, sys, threading, webbrowser
+
+import importlib.util
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+
 from app_logging import LOG_FILE, configure_logging
+from bot import ConfigError, join_meeting, validate_config
 
-ROOT=Path(__file__).resolve().parent
-logger=configure_logging()
-HOST="127.0.0.1"; PORT=8765; TOKEN=secrets.token_urlsafe(24)
-RUNNING=False
-HTML=r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Zoom Attendance</title><style>
-:root{color-scheme:dark;--bg:#0b1020;--panel:#131d32;--line:#293752;--muted:#91a0b9;--text:#edf2ff;--accent:#779aff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 20% 0,#1b2d50,transparent 48%),var(--bg);color:var(--text);font:15px/1.5 Segoe UI,system-ui,sans-serif}main{max-width:1160px;margin:auto;padding:30px 20px}h1{font-size:clamp(24px,4vw,34px);margin:0}.muted{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:18px;margin:17px 0}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}input,select,button{font:inherit;border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:#0c1528;color:var(--text);min-height:40px}input[type=search]{flex:1;min-width:180px}button{cursor:pointer;background:#1b2b49}button:hover{border-color:var(--accent)}button.primary{background:#3156a6}button:disabled{opacity:.5;cursor:wait}.logs{margin-top:13px;max-height:56vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#080e1b}.entry{display:grid;grid-template-columns:155px 78px 1fr;gap:10px;padding:9px 12px;border-bottom:1px solid #1c2940;font:13px/1.45 Consolas,monospace;overflow-wrap:anywhere}.time{color:#8495b3}.level{font-weight:bold}.INFO{color:#78b5ff}.WARNING{color:#f4c76b}.ERROR,.CRITICAL{color:#ff8585}.DEBUG{color:#9ba7bb}.empty{padding:38px;text-align:center;color:var(--muted)}.notice{min-height:22px;color:#6dd6ad;margin-top:9px}.bad{color:#ff9999}.stats{font-size:13px;color:var(--muted);margin-top:10px}@media(max-width:640px){main{padding:18px 11px}.panel{padding:13px}.entry{grid-template-columns:1fr;gap:2px}.logs{max-height:62vh}}</style></head><body><main><h1>Zoom Attendance</h1><p class="muted">Локальная панель управления и журнал событий. Пароли, ссылки и данные встреч не отображаются.</p>
-<section class="panel"><div class="bar"><label>Уровень <select id="level"><option value="ALL">Все</option><option>DEBUG</option><option>INFO</option><option>WARNING</option><option>ERROR</option><option>CRITICAL</option></select></label><input id="q" type="search" placeholder="Поиск по журналу…"><button id="refresh">Обновить</button><button id="copy">Копировать всё</button><button id="copyFiltered">Копировать найденное</button><button id="clear">Очистить отображение</button></div><div class="stats" id="stats">Загрузка…</div><div class="logs" id="logs"><div class="empty">Загрузка журнала…</div></div><div class="notice" id="notice" role="status"></div></section>
-<section class="panel"><h2 style="font-size:18px;margin:0 0 8px">Ручной запуск</h2><p class="muted">Используется локальный config.json. Автоматическое расписание GitHub Actions продолжает работать отдельно.</p><div class="bar"><select id="meeting"><option value="0">Встреча 1</option></select><button class="primary" id="run">Запустить выбранную встречу</button></div><div id="runNotice" class="notice"></div></section></main>
-<script>const token="__TOKEN__", $=x=>document.getElementById(x);let entries=[],hiddenBefore=0;function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function api(path,opts={}){let r=await fetch(path,{...opts,headers:{'Content-Type':'application/json','X-Local-Token':token,...opts.headers}});if(!r.ok)throw Error(await r.text()||('HTTP '+r.status));return r.json()}
-function filtered(){let q=$('q').value.toLowerCase(),l=$('level').value;return entries.filter(e=>(l==='ALL'||e.level===l)&&(!q||e.raw.toLowerCase().includes(q)))}
-function render(){let rows=filtered();$('stats').textContent=rows.length+' из '+entries.length+' записей';$('logs').innerHTML=rows.length?rows.map(e=>'<div class="entry"><span class="time">'+esc(e.time)+'</span><span class="level '+esc(e.level)+'">'+esc(e.level)+'</span><span>'+esc(e.message)+'</span></div>').join(''):'<div class="empty">Нет записей, соответствующих фильтру.</div>'}
-function note(s,bad=false){$('notice').textContent=s;$('notice').className='notice'+(bad?' bad':'')}
-async function refresh(){try{entries=(await api('/api/logs')).entries.filter(e=>!hiddenBefore||new Date(e.time.replace(' ','T')).getTime()>hiddenBefore);render()}catch(e){$('logs').innerHTML='<div class="empty">Ошибка загрузки: '+esc(e.message)+'</div>'}}
-async function copy(rows){try{let s=rows.map(e=>e.raw).join('\n');if(!s)throw Error('Нет записей для копирования');await navigator.clipboard.writeText(s);note('Скопировано строк: '+rows.length)}catch(e){note('Не удалось скопировать: '+e.message,true)}}
-$('level').onchange=render;$('q').oninput=render;$('refresh').onclick=refresh;$('copy').onclick=()=>copy(entries);$('copyFiltered').onclick=()=>copy(filtered());
-$('clear').onclick=async()=>{try{hiddenBefore=Date.now();entries=[];render();note('Отображение очищено; файл журнала сохранён.')}catch(e){note('Ошибка: '+e.message,true)}};
-$('run').onclick=async()=>{let b=$('run');b.disabled=true;$('runNotice').textContent='Запуск…';try{let d=await api('/api/run',{method:'POST',body:JSON.stringify({index:Number($('meeting').value)})});$('runNotice').textContent=d.message;setTimeout(refresh,600)}catch(e){$('runNotice').textContent='Ошибка: '+e.message}finally{b.disabled=false}};
-async function status(){try{let d=await api('/api/status');$('meeting').innerHTML=Array.from({length:d.meetings},(_,i)=>'<option value="'+i+'">Встреча '+(i+1)+'</option>').join('');if(!d.meetings)$('runNotice').textContent='Локальный config.json не найден. Настройте его перед ручным запуском.'}catch(e){$('runNotice').textContent='Статус недоступен'}}
-refresh();status();setInterval(refresh,5000);</script></body></html>"""
+ROOT = Path(__file__).resolve().parent
+logger = configure_logging()
+HOST = "127.0.0.1"
+PORT = 0
+TOKEN = secrets.token_urlsafe(32)
+MAX_REQUEST_BYTES = 60_000
+MAX_SECRET_BYTES = 48_000
+DEVICE_URL = "https://github.com/login/device"
+DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b")
 
-def entries():
-    if not LOG_FILE.exists(): return []
-    out=[]
-    for line in LOG_FILE.read_text(encoding="utf-8",errors="replace").splitlines()[-5000:]:
-        p=line.split(" | ",2)
-        out.append({"time":p[0] if len(p)==3 else "","level":p[1].strip() if len(p)==3 else "INFO","message":p[2] if len(p)==3 else line,"raw":line})
-    return out
+AUTH_LOCK = threading.RLock()
+AUTH_ENV: dict[str, str] | None = None
+AUTH_TEMP: tempfile.TemporaryDirectory | None = None
+AUTH_PROCESS: subprocess.Popen[str] | None = None
+AUTH_STATE: dict[str, object] = {"state": "unknown", "message": "", "device_code": "", "repo": ""}
+AUTH_LAST_CHECK = 0.0
+
+JOB_LOCK = threading.RLock()
+JOB_ACTIVE = False
+RUNTIME_LOCK = threading.RLock()
+RUNTIME_STATE: dict[str, str] = {"status": "checking", "message": "Подготовка компонентов приложения…"}
+
+JOB_STATE: dict[str, object] = {
+    "status": "idle", "phase": "Ожидание", "message": "Заполните параметры конференции.",
+    "progress": 0, "updated": time.time(),
+}
+
+HTML = r"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zoom Attendance — управление</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#131d32;--line:#293752;--muted:#91a0b9;--text:#edf2ff;--accent:#779aff;--green:#58cba2;--red:#ff9696;--yellow:#f1c76a}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 20% 0,#1b2d50,transparent 48%),var(--bg);color:var(--text);font:15px/1.5 Segoe UI,system-ui,sans-serif}
+main{max-width:1120px;margin:auto;padding:30px 20px 48px}h1{font-size:clamp(25px,4vw,35px);margin:0}h2{font-size:19px;margin:0 0 12px}h3{font-size:16px;margin:0}p{margin:7px 0 14px}.muted{color:var(--muted)}
+header,.panel-head,.status-line{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}header{margin-bottom:22px}.pill{display:inline-flex;border:1px solid var(--line);border-radius:30px;padding:6px 11px;color:var(--muted);font-size:13px}.pill.good{color:var(--green);border-color:#276b58}.pill.bad{color:var(--red);border-color:#714044}
+.panel{background:rgba(19,29,50,.96);border:1px solid var(--line);border-radius:16px;padding:20px;margin:17px 0;box-shadow:0 12px 36px #0003}.panel-head{align-items:start;margin-bottom:10px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}.field{display:flex;flex-direction:column;gap:5px;min-width:0}.field.full{grid-column:1/-1}
+label{font-size:13px;color:#cbd5e8}input,select,button{font:inherit;border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:#0c1528;color:var(--text);min-height:42px;max-width:100%}
+input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}input[type=checkbox],input[type=radio]{min-height:0;width:16px;height:16px;accent-color:var(--accent);vertical-align:middle;margin:0 7px 0 0}
+button{cursor:pointer;background:#1b2b49}button:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:wait}button.primary{background:#3156a6;border-color:#5278d4}button.subtle{background:transparent}button.danger{color:#ffb0b0}
+.help{font-size:12px;color:var(--muted)}.notice{min-height:22px;color:var(--green);margin-top:9px;font-size:13px}.notice.bad{color:var(--red)}
+.warning{padding:12px 14px;border:1px solid #66532d;background:#2b2418;border-radius:10px;color:#ead49a;font-size:13px;margin-top:15px}
+.meeting-card{border:1px solid var(--line);border-radius:12px;padding:15px;margin:12px 0;background:#101a2c}.meeting-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.days{display:flex;gap:10px;flex-wrap:wrap;padding-top:5px}.days label,.checkline{display:inline-flex;align-items:center;gap:7px;color:var(--text);font-size:13px}
+.mode{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0}.hidden{display:none!important}
+.auth-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.device-code{font:700 25px/1.3 Consolas,monospace;letter-spacing:3px;padding:10px 14px;background:#0a1325;border:1px dashed var(--accent);border-radius:10px;display:inline-block;margin:8px 0}
+a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;overflow:hidden;margin:12px 0}.progress{height:100%;width:0;background:linear-gradient(90deg,#5378d8,#5bc6a3);transition:width .3s}
+.logs{margin-top:12px;max-height:36vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#080e1b}.entry{display:grid;grid-template-columns:155px 78px 1fr;gap:10px;padding:8px 12px;border-bottom:1px solid #1c2940;font:12px/1.45 Consolas,monospace;overflow-wrap:anywhere}.entry:last-child{border-bottom:0}
+.time{color:#8495b3}.level{font-weight:bold}.INFO{color:#78b5ff}.WARNING{color:var(--yellow)}.ERROR,.CRITICAL{color:var(--red)}.DEBUG{color:#9ba7bb}.empty{padding:28px;text-align:center;color:var(--muted)}
+.toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.toolbar input[type=search]{flex:1;min-width:170px}footer{color:var(--muted);font-size:12px;padding:8px 2px}
+@media(max-width:700px){main{padding:20px 12px}.panel{padding:14px}.grid{grid-template-columns:1fr}.field.full{grid-column:auto}.entry{grid-template-columns:1fr;gap:2px}.logs{max-height:45vh}}
+</style></head><body><main>
+<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p></div><div class="auth-row"><span class="pill" id="appStatus">Подготовка среды…</span><button class="subtle hidden" id="retryRuntime" type="button">Повторить подготовку</button></div></header>
+
+<section class="panel">
+<div class="panel-head"><div><h2>1. Параметры конференции</h2><p class="muted">Поля соответствуют текущей конфигурации скрипта.</p></div><button class="subtle" id="addMeeting" type="button">＋ Добавить встречу</button></div>
+<div id="meetings"></div>
+<div class="grid"><div class="field"><label for="timezone">Часовой пояс</label><input id="timezone" type="text" value="Europe/Kyiv" maxlength="64" required><span class="help">Например, Europe/Kyiv. Время расписания учитывает эту зону.</span></div></div>
+<div class="warning">Весь список заменит GitHub Actions secret <strong>ZOOM_MEETINGS_JSON</strong> в репозитории проекта. Добавьте сюда все встречи, которые нужно оставить в автоматическом расписании. Секреты не выводятся в журнал и не сохраняются в файлы проекта.</div>
+</section>
+
+<section class="panel">
+<h2>2. Авторизация GitHub CLI</h2><div class="auth-row"><span class="pill" id="authStatus">Проверка…</span><span class="muted" id="repoName"></span></div>
+<p class="muted" id="authMessage">Приложение проверит сохранённую сессию gh. Повторный вход при действующей авторизации не нужен.</p>
+<label class="checkline"><input id="remember" type="checkbox" checked> Запомнить новый вход на этом компьютере</label>
+<p class="help">Без флажка новая сессия будет временной и удалится после сохранения расписания. Существующую авторизацию приложение не удаляет.</p>
+<div class="auth-row" style="margin-top:12px"><button class="primary" id="loginButton" type="button">Авторизовать через GitHub</button><a id="installGh" class="hidden" href="https://cli.github.com/" target="_blank" rel="noopener">Установить GitHub CLI</a></div>
+<div id="deviceBox" class="hidden"><p>Введите одноразовый код на странице подтверждения GitHub:</p><div class="device-code" id="deviceCode"></div><p><a href="https://github.com/login/device" target="_blank" rel="noopener">Открыть github.com/login/device</a></p></div>
+<div id="authNotice" class="notice" role="status"></div>
+</section>
+
+<section class="panel">
+<h2>3. Сохранение и запуск</h2><p class="muted">После сохранения расписания выбранная встреча начнёт подключаться немедленно. Время начала, выбранное выше, сохранится для будущих запусков через GitHub Actions.</p>
+<div class="status-line"><strong id="jobTitle">Ожидание параметров</strong><span class="muted" id="jobPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div>
+<p class="muted" id="jobMessage">Заполните форму и авторизуйте GitHub CLI.</p><button class="primary" id="submitButton" type="button" disabled>Сохранить расписание и подключиться сейчас</button><div id="submitNotice" class="notice" role="status"></div>
+</section>
+
+<section class="panel">
+<div class="panel-head"><div><h2>Журнал событий</h2><p class="muted">Обновляется автоматически. Ссылки, имена и коды доступа не отображаются.</p></div></div>
+<div class="toolbar"><label>Уровень <select id="level"><option value="ALL">Все</option><option>DEBUG</option><option>INFO</option><option>WARNING</option><option>ERROR</option><option>CRITICAL</option></select></label><input id="search" type="search" placeholder="Поиск по журналу…"><button id="refreshLogs" type="button">Обновить</button><button id="copyAll" type="button">Копировать всё</button><button id="copyFiltered" type="button">Копировать найденное</button><button id="clearView" class="danger" type="button">Очистить отображение</button></div>
+<div class="muted" id="logCount" style="font-size:12px;margin-top:10px">Загрузка…</div><div class="logs" id="logs"><div class="empty">Загрузка журнала…</div></div><div id="logNotice" class="notice" role="status"></div>
+</section>
+<footer>Локальная панель доступна только на этом компьютере. Журнал находится в logs/zoom.log и ротируется автоматически.</footer>
+</main>
+
+<script>
+const token="__TOKEN__", $=id=>document.getElementById(id);
+let allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
+function esc(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function api(path,options={}){const r=await fetch(path,{...options,headers:{"Content-Type":"application/json","X-Local-Token":token,...(options.headers||{})}});let d={};try{d=await r.json();}catch(_){}if(!r.ok)throw Error(d.message||d.error||("HTTP "+r.status));return d;}
+function note(id,text,bad=false){$(id).textContent=text;$(id).className="notice"+(bad?" bad":"");}
+const weekdays=[["mon","Пн"],["tue","Вт"],["wed","Ср"],["thu","Чт"],["fri","Пт"],["sat","Сб"],["sun","Вс"]];
+function addMeeting(){
+ const id=meetingSerial++,card=document.createElement("div");card.className="meeting-card";card.dataset.id=id;
+ card.innerHTML='<div class="meeting-card-head"><h3 class="meeting-title">Встреча</h3><button type="button" class="danger remove-meeting">Удалить</button></div>'+
+ '<div class="grid">'+
+ '<div class="field full"><label>Ссылка-приглашение Zoom</label><input class="zoom-url" type="password" maxlength="2048" autocomplete="off" required placeholder="https://zoom.us/j/..."><span class="help">HTTPS-ссылка с домена zoom.us, zoom.com или zoomgov.com.</span><button type="button" class="subtle show-url">Показать ссылку</button></div>'+
+ '<div class="field full"><div class="mode"><label><input type="radio" class="weekly-mode" name="mode-'+id+'" checked> Повторяющаяся встреча</label><label><input type="radio" class="once-mode" name="mode-'+id+'"> Однократная встреча</label></div></div>'+
+ '<div class="field weekly-fields"><label>Время начала</label><input class="weekly-time" type="time" required></div>'+
+ '<div class="field once-fields hidden"><label>Дата встречи</label><input class="once-date" type="date"></div>'+
+ '<div class="field once-fields hidden"><label>Время начала</label><input class="once-time" type="time"></div>'+
+ '<div class="field full weekly-fields"><label>Дни недели</label><div class="days">'+weekdays.map((d,i)=>'<label><input type="checkbox" data-day="'+d[0]+'" '+(i<5?'checked':'')+'> '+d[1]+'</label>').join("")+'</div></div>'+
+ '<div class="field"><label>Продолжительность, минут (1–180)</label><input class="duration" type="number" min="1" max="180" step="1" value="60" required></div>'+
+ '<div class="field"><label>Подключаться заранее, минут (0–15)</label><input class="lead" type="number" min="0" max="15" step="1" value="5" required></div>'+
+ '<div class="field"><label>Допуск опоздания, минут (0–15)</label><input class="grace" type="number" min="0" max="15" step="1" value="5" required></div>'+
+ '<div class="field"><label>Имя участника</label><input class="display-name" type="text" maxlength="64" value="Guest" required></div>'+
+ '<div class="field full"><label>Отдельный код доступа (если нужен)</label><input class="passcode" type="password" maxlength="64" autocomplete="new-password"><button type="button" class="subtle show-pass">Показать код</button><span class="help">Пустое поле допустимо, если код встроен в ссылку.</span></div>'+
+ '<div class="field full"><label class="checkline"><input class="launch-choice" type="radio" name="launchMeeting" value="'+id+'"> Подключиться к этой встрече сразу после сохранения</label></div></div>';
+ $("meetings").appendChild(card);
+ card.querySelector(".remove-meeting").onclick=()=>{card.remove();if(!$("meetings").querySelector(".meeting-card"))addMeeting();updateMeetingLabels();};
+ card.querySelector(".weekly-mode").onchange=()=>toggleMode(card);card.querySelector(".once-mode").onchange=()=>toggleMode(card);
+ card.querySelector(".show-url").onclick=()=>{const x=card.querySelector(".zoom-url");x.type=x.type==="password"?"text":"password";card.querySelector(".show-url").textContent=x.type==="password"?"Показать ссылку":"Скрыть ссылку";};
+ card.querySelector(".show-pass").onclick=()=>{const x=card.querySelector(".passcode");x.type=x.type==="password"?"text":"password";card.querySelector(".show-pass").textContent=x.type==="password"?"Показать код":"Скрыть код";};
+ updateMeetingLabels();toggleMode(card);
+}
+function updateMeetingLabels(){const cards=[...$("meetings").querySelectorAll(".meeting-card")];cards.forEach((c,i)=>{c.querySelector(".meeting-title").textContent="Встреча "+(i+1);c.querySelector(".launch-choice").value=String(i);});if(cards.length&&!cards.some(c=>c.querySelector(".launch-choice").checked))cards[0].querySelector(".launch-choice").checked=true;}
+function toggleMode(card){const once=card.querySelector(".once-mode").checked;card.querySelectorAll(".weekly-fields").forEach(x=>x.classList.toggle("hidden",once));card.querySelectorAll(".once-fields").forEach(x=>x.classList.toggle("hidden",!once));card.querySelector(".weekly-time").required=!once;card.querySelector(".once-date").required=once;card.querySelector(".once-time").required=once;}
+function collectConfig(){
+ const timezone=$("timezone").value.trim(),cards=[...$("meetings").querySelectorAll(".meeting-card")];if(!timezone)throw Error("Укажите часовой пояс.");if(!cards.length)throw Error("Добавьте хотя бы одну встречу.");
+ const meetings=cards.map((c,i)=>{
+  const once=c.querySelector(".once-mode").checked,time=once?c.querySelector(".once-time").value:c.querySelector(".weekly-time").value,date=c.querySelector(".once-date").value;
+  if(!c.querySelector(".zoom-url").value.trim())throw Error("Укажите ссылку Zoom для встречи №"+(i+1)+".");
+  if(!time)throw Error("Укажите время начала встречи №"+(i+1)+".");if(once&&!date)throw Error("Укажите дату встречи №"+(i+1)+".");
+  const days=[...c.querySelectorAll("[data-day]:checked")].map(x=>x.dataset.day);if(!once&&!days.length)throw Error("Выберите дни недели встречи №"+(i+1)+".");
+  const durationRaw=c.querySelector(".duration").value.trim(),leadRaw=c.querySelector(".lead").value.trim(),graceRaw=c.querySelector(".grace").value.trim();
+  if(!durationRaw||!leadRaw||!graceRaw)throw Error("Заполните числовые параметры встречи №"+(i+1)+".");
+  const duration=Number(durationRaw),lead=Number(leadRaw),grace=Number(graceRaw);
+  if(!Number.isInteger(duration)||duration<1||duration>180)throw Error("Продолжительность встречи №"+(i+1)+" должна быть от 1 до 180 минут.");
+  if(!Number.isInteger(lead)||lead<0||lead>15||!Number.isInteger(grace)||grace<0||grace>15)throw Error("Интервалы подключения встречи №"+(i+1)+" должны быть от 0 до 15 минут.");
+  return {zoom_url:c.querySelector(".zoom-url").value.trim(),start:once?(date+" "+time):time,days:once?[]:days,duration_min:duration,join_lead_min:lead,join_grace_min:grace,display_name:c.querySelector(".display-name").value.trim()||"Guest",passcode:c.querySelector(".passcode").value};
+ });
+ const choice=document.querySelector('input[name="launchMeeting"]:checked');if(!choice)throw Error("Выберите встречу для немедленного подключения.");
+ return {config:{timezone:timezone,meetings:meetings},launch_index:Number(choice.value)};
+}
+async function refreshAuth(){
+ try{
+  const d=await api("/api/auth/status");ghInstalled=d.gh_installed;authenticated=d.authenticated;runtimeReady=!!d.runtime_ready;
+  $("appStatus").textContent=d.runtime_message||"Подготовка среды…";$("appStatus").className="pill "+(runtimeReady?"good":(d.runtime_status==="error"?"bad":""));
+  $("authStatus").textContent=d.message;$("authStatus").className="pill "+(authenticated?"good":(!ghInstalled?"bad":""));
+  $("repoName").textContent=d.repo?"Репозиторий: "+d.repo:"";$("authMessage").textContent=d.detail||"";
+  $("loginButton").disabled=authenticated||!ghInstalled||d.state==="authorizing";$("loginButton").textContent=authenticated?"GitHub авторизован":(d.state==="authorizing"?"Ожидается подтверждение…":"Авторизовать через GitHub");
+  $("installGh").classList.toggle("hidden",ghInstalled);$("deviceBox").classList.toggle("hidden",!d.device_code);$("deviceCode").textContent=d.device_code||"";
+  $("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;
+  if(!ghInstalled)note("authNotice","Установите GitHub CLI по ссылке выше и перезапустите панель.",true);
+  else if(d.state==="authorizing")note("authNotice","Подтвердите вход в браузере. Одноразовый код показан выше.");
+  else if(authenticated)note("authNotice","Существующая сессия GitHub CLI будет использована повторно.");
+ }catch(e){note("authNotice","Не удалось проверить авторизацию: "+e.message,true);}
+}
+$("loginButton").onclick=async()=>{ $("loginButton").disabled=true;note("authNotice","Запускается авторизация GitHub CLI…");try{const d=await api("/api/auth/login",{method:"POST",body:JSON.stringify({remember:$("remember").checked})});note("authNotice",d.message);refreshAuth();}catch(e){note("authNotice",e.message,true);$("loginButton").disabled=false;}};
+$("retryRuntime").onclick=async()=>{try{await api("/api/runtime/retry",{method:"POST",body:"{}"});note("authNotice","Повторная подготовка среды запущена.");refreshAuth();}catch(e){note("authNotice",e.message,true);}};
+async function refreshJob(){try{const d=await api("/api/state");jobRunning=!!d.active;$("jobTitle").textContent=d.phase;$("jobMessage").textContent=d.message;$("jobPercent").textContent=d.progress+"%";$("progress").style.width=d.progress+"%";$("submitButton").disabled=!authenticated||jobRunning;if(d.status==="failed")note("submitNotice",d.message,true);if(d.status==="completed")note("submitNotice",d.message);}catch(e){$("jobMessage").textContent="Не удалось получить состояние: "+e.message;}}
+$("submitButton").onclick=async()=>{let body;try{body=collectConfig();}catch(e){note("submitNotice",e.message,true);return;}const b=$("submitButton");b.disabled=true;note("submitNotice","Проверка параметров и сохранение в GitHub…");try{const d=await api("/api/submit",{method:"POST",body:JSON.stringify(body)});note("submitNotice",d.message);$("meetings").querySelectorAll(".zoom-url,.passcode").forEach(x=>x.value="");refreshJob();refreshAuth();}catch(e){note("submitNotice",e.message,true);b.disabled=!authenticated;}};
+$("addMeeting").onclick=addMeeting;$("level").onchange=renderLogs;$("search").oninput=renderLogs;$("refreshLogs").onclick=refreshLogs;$("copyAll").onclick=()=>copyLogs(allEntries);$("copyFiltered").onclick=()=>copyLogs(filteredEntries());
+$("clearView").onclick=async()=>{hiddenBefore=Date.now();allEntries=[];renderLogs();try{await api("/api/clear",{method:"POST",body:"{}"});note("logNotice","Отображение очищено; файл журнала не удалён.");}catch(e){note("logNotice",e.message,true);}};
+function filteredEntries(){const q=$("search").value.toLowerCase(),lv=$("level").value;return allEntries.filter(e=>(lv==="ALL"||e.level===lv)&&(!q||e.raw.toLowerCase().includes(q)));}
+function renderLogs(){const rows=filteredEntries();$("logCount").textContent=rows.length+" из "+allEntries.length+" записей";$("logs").innerHTML=rows.length?rows.map(e=>'<div class="entry"><span class="time">'+esc(e.time)+'</span><span class="level '+esc(e.level)+'">'+esc(e.level)+'</span><span>'+esc(e.message)+'</span></div>').join(""):'<div class="empty">Нет записей, соответствующих фильтру.</div>';}
+async function refreshLogs(){try{const d=await api("/api/logs");allEntries=d.entries.filter(e=>!hiddenBefore||new Date(e.time.replace(" ","T")).getTime()>hiddenBefore);renderLogs();}catch(e){$("logs").innerHTML='<div class="empty">Ошибка загрузки журнала: '+esc(e.message)+'</div>';}}
+async function copyLogs(rows){try{const value=rows.map(e=>e.raw).join("\n");if(!value)throw Error("Нет записей для копирования");await navigator.clipboard.writeText(value);note("logNotice","Скопировано строк: "+rows.length);}catch(e){note("logNotice","Не удалось скопировать журнал: "+e.message,true);}}
+addMeeting();refreshAuth();refreshJob();refreshLogs();setInterval(refreshLogs,4000);setInterval(refreshJob,1500);setInterval(refreshAuth,10000);
+</script></body></html>"""
+
+
+def _set_auth_state(**values: object) -> None:
+    global AUTH_LAST_CHECK
+    with AUTH_LOCK:
+        AUTH_STATE.update(values)
+        AUTH_LAST_CHECK = time.monotonic()
+
+
+def _gh_path() -> str | None:
+    return shutil.which("gh")
+
+
+def _safe_auth_env() -> dict[str, str]:
+    with AUTH_LOCK:
+        return dict(AUTH_ENV) if AUTH_ENV is not None else os.environ.copy()
+
+
+def _run_auth_status(env: dict[str, str]) -> bool:
+    gh = _gh_path()
+    if not gh:
+        return False
+    try:
+        result = subprocess.run(
+            [gh, "auth", "status", "--active", "--hostname", "github.com"],
+            cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=15, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _repo_name(env: dict[str, str]) -> str:
+    gh = _gh_path()
+    if not gh:
+        return ""
+    try:
+        result = subprocess.run(
+            [gh, "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=20, text=True, encoding="utf-8", errors="replace", check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        value = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value):
+            return value
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def auth_status(force: bool = False) -> dict[str, object]:
+    global AUTH_LAST_CHECK
+    with RUNTIME_LOCK:
+        runtime = dict(RUNTIME_STATE)
+    if not _gh_path():
+        return {"gh_installed": False, "authenticated": False, "state": "missing_cli",
+                "message": "GitHub CLI не найден",
+                "detail": "Установите GitHub CLI с официального сайта и перезапустите приложение.",
+                "device_code": "", "repo": "", "runtime_ready": runtime["status"] == "ready",
+                "runtime_status": runtime["status"], "runtime_message": runtime["message"]}
+    with AUTH_LOCK:
+        process, state, checked_at = AUTH_PROCESS, dict(AUTH_STATE), AUTH_LAST_CHECK
+    if process is not None and process.poll() is None:
+        return {"gh_installed": True, "authenticated": False, "state": "authorizing",
+                "message": "Ожидается вход в GitHub", "detail": str(state.get("message", "")),
+                "device_code": str(state.get("device_code", "")), "repo": "",
+                "runtime_ready": runtime["status"] == "ready", "runtime_status": runtime["status"],
+                "runtime_message": runtime["message"]}
+    if not force and state.get("state") == "authenticated" and time.monotonic() - checked_at < 30:
+        env = _safe_auth_env()
+        return {"gh_installed": True, "authenticated": True, "state": "authenticated",
+                "message": "GitHub CLI авторизован",
+                "detail": str(state.get("message", "Существующая сессия будет использована.")),
+                "device_code": "", "repo": str(state.get("repo", "")) or _repo_name(env),
+                "runtime_ready": runtime["status"] == "ready", "runtime_status": runtime["status"],
+                "runtime_message": runtime["message"]}
+    env = _safe_auth_env()
+    authenticated = _run_auth_status(env)
+    repo = _repo_name(env) if authenticated else ""
+    detail = "Будет использована существующая сессия." if authenticated else "Нажмите «Авторизовать через GitHub». Вводить токен в приложение не нужно."
+    _set_auth_state(state="authenticated" if authenticated else "unauthenticated",
+                    message=detail, device_code="", repo=repo)
+    return {"gh_installed": True, "authenticated": authenticated,
+            "state": "authenticated" if authenticated else "unauthenticated",
+            "message": "GitHub CLI авторизован" if authenticated else "Требуется авторизация GitHub CLI",
+            "detail": detail, "device_code": "", "repo": repo,
+            "runtime_ready": runtime["status"] == "ready", "runtime_status": runtime["status"],
+            "runtime_message": runtime["message"]}
+
+
+def _cleanup_temporary_auth() -> None:
+    global AUTH_TEMP, AUTH_ENV, AUTH_LAST_CHECK
+    with AUTH_LOCK:
+        temp = AUTH_TEMP
+        AUTH_TEMP = None
+        if temp is not None:
+            AUTH_ENV = None
+            AUTH_STATE.update(state="unauthenticated",
+                              message="Временная сессия GitHub CLI завершена.",
+                              device_code="", repo="")
+            AUTH_LAST_CHECK = time.monotonic()
+    if temp is not None:
+        try:
+            temp.cleanup()
+        except OSError:
+            logger.warning("Не удалось удалить временную конфигурацию GitHub CLI.")
+
+
+def _read_login_process(process: subprocess.Popen[str], env: dict[str, str]) -> None:
+    global AUTH_PROCESS, AUTH_ENV, AUTH_LAST_CHECK
+    captured: list[str] = []
+    try:
+        if process.stdout is not None:
+            for line in process.stdout:
+                captured.append(line.lower())
+                match = DEVICE_CODE_RE.search(line.upper())
+                if match:
+                    with AUTH_LOCK:
+                        AUTH_STATE.update(state="authorizing",
+                                          message="Введите одноразовый код на странице GitHub.",
+                                          device_code=match.group(0))
+                    try:
+                        webbrowser.open(DEVICE_URL)
+                    except Exception:
+                        pass
+                elif "browser" in line.lower() or "device" in line.lower():
+                    with AUTH_LOCK:
+                        AUTH_STATE["message"] = "Ожидается подтверждение входа в браузере GitHub."
+        code = process.wait()
+        if code == 0 and _run_auth_status(env):
+            repo = _repo_name(env)
+            with AUTH_LOCK:
+                AUTH_PROCESS = None
+                AUTH_ENV = env
+                AUTH_STATE.update(state="authenticated",
+                                  message="Авторизация GitHub успешно завершена.",
+                                  device_code="", repo=repo)
+                AUTH_LAST_CHECK = time.monotonic()
+            logger.info("Авторизация GitHub CLI завершена.")
+        else:
+            output = " ".join(captured)
+            message = ("GitHub CLI не смог запустить авторизацию без терминала. Обновите GitHub CLI."
+                       if "could not prompt" in output or "terminal" in output
+                       else "GitHub CLI не завершил авторизацию. Повторите вход и подтвердите запрос в браузере.")
+            with AUTH_LOCK:
+                AUTH_PROCESS = None
+                AUTH_STATE.update(state="unauthenticated", message=message, device_code="", repo="")
+            _cleanup_temporary_auth()
+            logger.warning("Авторизация GitHub CLI не завершилась (код %d).", code)
+    except Exception as exc:
+        with AUTH_LOCK:
+            AUTH_PROCESS = None
+            AUTH_STATE.update(state="error", message="Не удалось завершить авторизацию GitHub CLI.", device_code="")
+        _cleanup_temporary_auth()
+        logger.error("Ошибка процесса авторизации GitHub CLI (%s).", type(exc).__name__)
+    finally:
+        if process.stdout:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+
+
+def start_authentication(remember: bool) -> dict[str, object]:
+    global AUTH_TEMP, AUTH_ENV, AUTH_PROCESS, AUTH_LAST_CHECK
+    gh = _gh_path()
+    if not gh:
+        raise RuntimeError("GitHub CLI не установлен. Сначала установите его.")
+    if _run_auth_status(os.environ.copy()):
+        repo = _repo_name(os.environ.copy())
+        with AUTH_LOCK:
+            AUTH_ENV = None
+            AUTH_STATE.update(state="authenticated",
+                              message="Используется существующая авторизация GitHub CLI.",
+                              device_code="", repo=repo)
+            AUTH_LAST_CHECK = time.monotonic()
+        return {"state": "authenticated", "message": "Найдена существующая сессия GitHub CLI. Повторный вход не требуется."}
+    with AUTH_LOCK:
+        if AUTH_PROCESS is not None and AUTH_PROCESS.poll() is None:
+            return {"state": "authorizing", "message": "Авторизация уже выполняется."}
+    _cleanup_temporary_auth()
+    env = os.environ.copy()
+    temp: tempfile.TemporaryDirectory | None = None
+    if not remember:
+        temp = tempfile.TemporaryDirectory(prefix="zoom-gh-session-")
+        env["GH_CONFIG_DIR"] = temp.name
+    command = [gh, "auth", "login", "--hostname", "github.com", "--web",
+               "--git-protocol", "https", "--skip-ssh-key"]
+    if not remember:
+        # Force the credential into the temporary GH_CONFIG_DIR rather than the OS keychain.
+        command.append("--insecure-storage")
+    try:
+        process = subprocess.Popen(
+            command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        if temp is not None:
+            temp.cleanup()
+        raise RuntimeError("Не удалось запустить GitHub CLI. Проверьте установку gh.") from None
+    with AUTH_LOCK:
+        AUTH_TEMP, AUTH_ENV, AUTH_PROCESS = temp, env, process
+        AUTH_STATE.update(state="authorizing",
+                          message="Ожидается подтверждение в браузере GitHub.",
+                          device_code="", repo="")
+        AUTH_LAST_CHECK = time.monotonic()
+    threading.Thread(target=_read_login_process, args=(process, env), daemon=True).start()
+    logger.info("Запущен процесс авторизации GitHub CLI.")
+    return {"state": "authorizing", "message": "Откройте окно подтверждения GitHub и завершите вход."}
+
+
+def _friendly_gh_error(stderr: str) -> str:
+    value = (stderr or "").lower()
+    if "403" in value or "resource not accessible" in value or "permission" in value:
+        return "У выбранной учётной записи недостаточно прав для управления Actions secrets этого репозитория."
+    if "not a git repository" in value or "could not determine repository" in value or "no repository" in value:
+        return "Не удалось определить репозиторий проекта. Убедитесь, что приложение запущено из клона GitHub-репозитория."
+    if "not found" in value or "404" in value:
+        return "Репозиторий не найден или у текущей учётной записи нет к нему доступа."
+    return "GitHub CLI не смог сохранить расписание. Проверьте подключение, авторизацию и права на Actions secrets."
+
+
+def _set_job(**values: object) -> None:
+    with JOB_LOCK:
+        JOB_STATE.update(values)
+        JOB_STATE["updated"] = time.time()
+
+
+class _UiProgressHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage()
+        phases = [
+            ("Запуск Chromium", "Запуск браузера", 48),
+            ("Chromium запущен", "Браузер запущен", 53),
+            ("Контекст браузера создан", "Подготовка страницы встречи", 58),
+            ("Страница встречи загружена", "Страница конференции открыта", 63),
+            ("Форма имени участника", "Подготовка данных участника", 68),
+            ("Кнопка входа нажата", "Ожидание входа в конференцию", 75),
+            ("Подтверждён вход во встречу", "Вход подтверждён; сессия выполняется", 85),
+            ("Сессия завершена", "Сессия завершена", 100),
+        ]
+        for marker, phase, progress in phases:
+            if marker.lower() in message.lower():
+                _set_job(phase=phase, message=message, progress=progress)
+                break
+
+
+if not any(isinstance(handler, _UiProgressHandler) for handler in logger.handlers):
+    logger.addHandler(_UiProgressHandler())
+
+
+def _job_worker(config: dict[str, object], launch_index: int) -> None:
+    global JOB_ACTIVE
+    env = _safe_auth_env()
+    try:
+        with RUNTIME_LOCK:
+            if RUNTIME_STATE["status"] != "ready":
+                raise RuntimeError("Рабочее окружение ещё не готово. Дождитесь завершения подготовки.")
+        _set_job(status="saving", phase="Проверка GitHub",
+                 message="Проверяется доступ к репозиторию GitHub…", progress=10)
+        gh = _gh_path()
+        if not gh or not _run_auth_status(env):
+            raise RuntimeError("GitHub CLI не авторизован. Выполните вход через раздел GitHub.")
+        repo_result = subprocess.run(
+            [gh, "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        repo = repo_result.stdout.strip()
+        if repo_result.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            raise RuntimeError(_friendly_gh_error(repo_result.stderr))
+        secret = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
+        if len(secret.encode("utf-8")) > MAX_SECRET_BYTES:
+            raise ValueError("Размер конфигурации превышает лимит GitHub secret (48 КБ).")
+        _set_job(status="saving", phase="Сохранение расписания",
+                 message="Сохраняется расписание в GitHub Actions secret…", progress=28)
+        saved = subprocess.run(
+            [gh, "secret", "set", "ZOOM_MEETINGS_JSON", "--repo", repo],
+            cwd=ROOT, env=env, input=secret,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if saved.returncode != 0:
+            raise RuntimeError(_friendly_gh_error(saved.stderr))
+        logger.info("Расписание из %d встреч сохранено в GitHub Actions secret репозитория %s.",
+                    len(config["meetings"]), repo)
+        _cleanup_temporary_auth()
+        _set_job(status="connecting", phase="Подключение к Zoom",
+                 message="Расписание сохранено. Запускается браузер и выполняется вход в выбранную встречу…",
+                 progress=42)
+        logger.info("Начат немедленный запуск встречи №%d из локального интерфейса.", launch_index + 1)
+        join_meeting(config, launch_index, manual=True)
+        _set_job(status="completed", phase="Сессия завершена",
+                 message="Скрипт завершил сессию по заданной продолжительности.", progress=100)
+        logger.info("Немедленная сессия встречи №%d завершена.", launch_index + 1)
+    except (ConfigError, ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        message = str(exc)
+        safe_messages = (
+            "GitHub CLI не авторизован", "GitHub CLI не смог сохранить", "недостаточно прав",
+            "Репозиторий не найден", "Не удалось определить репозиторий", "Размер конфигурации",
+        )
+        if not any(part in message for part in safe_messages):
+            message = "Операция не выполнена. Откройте журнал для диагностических сведений."
+        _set_job(status="failed", phase="Ошибка", message=message, progress=100)
+        logger.error("Сохранение конфигурации или запуск завершились ошибкой (%s).", type(exc).__name__)
+        _cleanup_temporary_auth()
+    except Exception as exc:
+        _set_job(status="failed", phase="Ошибка подключения",
+                 message="Не удалось подключиться к конференции. Проверьте журнал и параметры встречи.",
+                 progress=100)
+        logger.error("Необработанная ошибка задачи (%s).", type(exc).__name__)
+        _cleanup_temporary_auth()
+    finally:
+        with JOB_LOCK:
+            JOB_ACTIVE = False
+            JOB_STATE["updated"] = time.time()
+
+
+def _prepare_runtime() -> None:
+    """Install Python requirements and Playwright Chromium when absent."""
+    with RUNTIME_LOCK:
+        RUNTIME_STATE.update(status="checking", message="Проверка Python-зависимостей…")
+    try:
+        missing = importlib.util.find_spec("playwright") is None or importlib.util.find_spec("tzdata") is None
+        if missing:
+            logger.info("Установка недостающих Python-зависимостей из requirements.txt.")
+            with RUNTIME_LOCK:
+                RUNTIME_STATE.update(status="installing", message="Установка Python-зависимостей…")
+            result = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")],
+                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=300, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode != 0:
+                raise RuntimeError("Не удалось установить Python-зависимости.")
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as playwright:
+            chromium_path = Path(playwright.chromium.executable_path)
+        if not chromium_path.is_file():
+            logger.info("Подготовка браузера Chromium для Playwright.")
+            with RUNTIME_LOCK:
+                RUNTIME_STATE.update(status="installing", message="Загрузка браузера Chromium…")
+            result = subprocess.run(
+                [sys.executable, "-m", "playwright", "install", "chromium"],
+                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=600, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode != 0:
+                raise RuntimeError("Не удалось установить браузер Chromium.")
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                raise RuntimeError("Файл браузера Chromium не найден.")
+        with RUNTIME_LOCK:
+            RUNTIME_STATE.update(status="ready", message="Рабочее окружение готово")
+        logger.info("Python-зависимости и браузер Chromium готовы.")
+    except Exception as exc:
+        with RUNTIME_LOCK:
+            RUNTIME_STATE.update(status="error", message="Не удалось подготовить среду. Проверьте интернет и права установки.")
+        logger.error("Подготовка рабочего окружения завершилась ошибкой (%s).", type(exc).__name__)
+
+
+def retry_runtime_preparation() -> None:
+    with RUNTIME_LOCK:
+        if RUNTIME_STATE["status"] in {"checking", "installing"}:
+            return
+        RUNTIME_STATE.update(status="checking", message="Повторная подготовка компонентов…")
+    threading.Thread(target=_prepare_runtime, daemon=True).start()
+
+
+def log_entries() -> list[dict[str, str]]:
+    if not LOG_FILE.exists():
+        return []
+    try:
+        lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]
+    except OSError:
+        return []
+    result = []
+    for line in lines:
+        parts = line.split(" | ", 2)
+        if len(parts) == 3:
+            result.append({"time": parts[0], "level": parts[1].strip(), "message": parts[2], "raw": line})
+        else:
+            result.append({"time": "", "level": "INFO", "message": line, "raw": line})
+    return result
+
+
+def validate_submission(data: object) -> tuple[dict[str, object], int]:
+    if not isinstance(data, dict):
+        raise ValueError("Некорректный формат запроса.")
+    try:
+        config = validate_config(data.get("config"))
+    except ConfigError:
+        raise ValueError("Проверьте ссылку Zoom, расписание, часовой пояс и числовые параметры.") from None
+    selected = data.get("launch_index")
+    if isinstance(selected, bool) or not isinstance(selected, int) or not 0 <= selected < len(config["meetings"]):
+        raise ValueError("Выберите встречу для немедленного подключения.")
+    secret = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
+    if len(secret.encode("utf-8")) > MAX_SECRET_BYTES:
+        raise ValueError("Суммарный размер расписания превышает лимит GitHub secret (48 КБ).")
+    return config, selected
+
 
 class Handler(BaseHTTPRequestHandler):
-    def send_json(self,data,status=200):
-        body=json.dumps(data,ensure_ascii=False).encode()
-        self.send_response(status);self.send_header("Content-Type","application/json; charset=utf-8");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
-    def authorized(self):
-        return self.headers.get("Host","").startswith(HOST+":") and secrets.compare_digest(self.headers.get("X-Local-Token",""),TOKEN)
-    def do_GET(self):
-        path=urlparse(self.path).path
-        if path=="/":
-            body=HTML.replace("__TOKEN__",TOKEN).encode();self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
-        elif not self.authorized(): self.send_json({"error":"Forbidden"},403)
-        elif path=="/api/logs": self.send_json({"entries":entries()})
-        elif path=="/api/status":
-            try:
-                from bot import load_config
-                self.send_json({"meetings":len(load_config()["meetings"])})
-            except Exception: self.send_json({"meetings":0})
-        else:self.send_json({"error":"Not found"},404)
-    def do_POST(self):
-        global RUNNING
-        if not self.authorized(): self.send_json({"error":"Forbidden"},403);return
-        try:data=json.loads(self.rfile.read(min(int(self.headers.get("Content-Length","0")),2048)) or b"{}")
-        except Exception:self.send_json({"error":"Invalid request"},400);return
-        path=urlparse(self.path).path
-        if path=="/api/clear": logger.info("Пользователь очистил отображение журнала; файл сохранён.");self.send_json({"ok":True})
-        elif path=="/api/run":
-            if RUNNING:self.send_json({"error":"Операция уже выполняется"},409);return
-            try:
-                from bot import load_config
-                cfg=load_config();idx=data.get("index")
-                if isinstance(idx,bool) or not isinstance(idx,int) or not 0<=idx<len(cfg["meetings"]):raise ValueError()
-            except Exception:self.send_json({"error":"Локальная конфигурация не найдена или выбор встречи некорректен"},400);return
-            RUNNING=True
-            def worker():
-                global RUNNING
-                try:
-                    env=os.environ.copy()
-                    p=subprocess.Popen([sys.executable,str(ROOT/"bot.py"),"--run-now","--meeting-index",str(idx)],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-                    logger.info("Ручной запуск встречи №%d начат (PID %d).",idx+1,p.pid);code=p.wait()
-                    if code==0:logger.info("Ручной запуск встречи №%d завершён успешно.",idx+1)
-                    else:logger.error("Ручной запуск встречи №%d завершился с кодом %d.",idx+1,code)
-                except Exception as exc:logger.exception("Ошибка ручного запуска (%s).",type(exc).__name__)
-                finally:RUNNING=False
-            threading.Thread(target=worker,daemon=True).start();self.send_json({"ok":True,"message":"Запуск отправлен. Ход выполнения появится в журнале."},202)
-        else:self.send_json({"error":"Not found"},404)
-    def log_message(self,fmt,*args):logger.debug("HTTP %s %s",self.address_string(),fmt%args)
+    server_version = "ZoomAttendanceLocal"
+    sys_version = ""
 
-def main():
-    server=ThreadingHTTPServer((HOST,PORT),Handler);server.daemon_threads=True
-    url=f"http://{HOST}:{PORT}/";logger.info("Локальная панель запущена: %s",url);webbrowser.open(url)
-    try:server.serve_forever()
-    except KeyboardInterrupt:logger.info("Остановка локальной панели.")
-    finally:server.server_close()
-if __name__=="__main__":main()
+    def _json(self, payload: object, status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        return self.headers.get("Host", "") == HOST + ":" + str(PORT) and secrets.compare_digest(
+            self.headers.get("X-Local-Token", ""), TOKEN
+        )
+
+    def _read_json(self) -> object:
+        size = self.headers.get("Content-Length", "0")
+        if not size.isdigit() or int(size) <= 0:
+            raise ValueError("Некорректный размер запроса.")
+        if int(size) > MAX_REQUEST_BYTES:
+            raise OverflowError("Слишком большой запрос.")
+        return json.loads(self.rfile.read(int(size)))
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/":
+            page = HTML.replace("__TOKEN__", TOKEN).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
+        if not self._authorized():
+            self._json({"error": "Forbidden"}, 403)
+            return
+        if path == "/api/auth/status":
+            self._json(auth_status())
+        elif path == "/api/logs":
+            self._json({"entries": log_entries()})
+        elif path == "/api/state":
+            with JOB_LOCK:
+                state = dict(JOB_STATE)
+                state["active"] = JOB_ACTIVE
+            self._json(state)
+        else:
+            self._json({"error": "Not found"}, 404)
+
+    def do_POST(self) -> None:
+        global JOB_ACTIVE
+        if not self._authorized():
+            self._json({"error": "Forbidden"}, 403)
+            return
+        try:
+            data = self._read_json()
+        except OverflowError as exc:
+            self._json({"error": str(exc)}, 413)
+            return
+        except (ValueError, json.JSONDecodeError):
+            self._json({"error": "Некорректный запрос."}, 400)
+            return
+        path = urlparse(self.path).path
+        if path == "/api/auth/login":
+            remember = isinstance(data, dict) and data.get("remember") is True
+            try:
+                self._json(start_authentication(remember))
+            except RuntimeError as exc:
+                self._json({"error": str(exc)}, 400)
+            return
+        if path == "/api/submit":
+            try:
+                config, launch_index = validate_submission(data)
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+                return
+            with JOB_LOCK:
+                if JOB_ACTIVE:
+                    self._json({"error": "Другая операция уже выполняется."}, 409)
+                    return
+                if not auth_status(force=True).get("authenticated"):
+                    self._json({"error": "Сначала выполните авторизацию GitHub CLI."}, 401)
+                    return
+                JOB_ACTIVE = True
+                JOB_STATE.update(status="saving", phase="Подготовка",
+                                 message="Параметры проверены. Начинается сохранение расписания…",
+                                 progress=5, updated=time.time())
+            logger.info("Пользователь отправил конфигурацию через локальный интерфейс; значения полей не журналируются.")
+            threading.Thread(target=_job_worker, args=(config, launch_index), daemon=True).start()
+            self._json({"ok": True, "message": "Параметры приняты. Сохранение и подключение начались."}, 202)
+            return
+        if path == "/api/runtime/retry":
+            retry_runtime_preparation()
+            self._json({"ok": True})
+            return
+        if path == "/api/clear":
+            logger.info("Пользователь очистил отображение журнала; файл сохранён.")
+            self._json({"ok": True})
+            return
+        self._json({"error": "Not found"}, 404)
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        return
+
+
+def main() -> None:
+    global PORT
+    server = ThreadingHTTPServer((HOST, 0), Handler)
+    server.daemon_threads = True
+    PORT = int(server.server_address[1])
+    threading.Thread(target=_prepare_runtime, daemon=True).start()
+    url = "http://" + HOST + ":" + str(PORT) + "/"
+    logger.info("Локальная панель запущена на 127.0.0.1.")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        logger.warning("Не удалось автоматически открыть браузер. Адрес панели: %s", url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Остановка локальной панели.")
+    finally:
+        server.server_close()
+        with AUTH_LOCK:
+            process = AUTH_PROCESS
+        if process is not None and process.poll() is None:
+            process.terminate()
+        _cleanup_temporary_auth()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,85 +1,83 @@
-# Zoom attendance scheduler
+# Zoom Attendance
 
-A small Python and Playwright project that checks a private meeting schedule and joins a permitted Zoom Web App session from a browser.
+Python 3.12+, Playwright and GitHub Actions project for joining a permitted Zoom Web App meeting. The Windows interface collects meeting settings, manages GitHub CLI authentication, stores the schedule as a GitHub Actions secret and can start one selected meeting immediately on the local computer.
 
-## Privacy model
+## Windows interface
 
-This repository is public. GitHub always displays the repository owner and account identity. A public repository under a personal account cannot hide that ownership relationship.
+The daily workflow is the graphical interface. You do not need to edit JSON files, run `configure_meetings.py`, or type `gh auth login`.
 
-The project does not store meeting invitation URLs, passcodes, participant display names, or schedules in Git. Store the complete configuration only in the repository Actions secret `ZOOM_MEETINGS_JSON`.
+### One-time prerequisites
 
-The attendance workflow never accepts meeting URLs or names as dispatch inputs. It does not print configuration values, browser exception text, page URLs, meeting IDs, passcodes, or participant names. It does not upload screenshots, traces, videos, or configuration artifacts. The separate validation workflow has no access to repository secrets.
+- Install Python 3.12 or newer.
+- Install [GitHub CLI](https://cli.github.com/). The application uses its existing authenticated session or starts its browser-based login flow from the interface.
+- Clone this repository to the computer.
 
-GitHub Actions logs and run metadata for public repositories are visible to the public. Treat every workflow log as public output. See [GitHub's documentation on workflow logs](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs) and [public repository visibility](https://docs.github.com/en/enterprise-cloud%40latest/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility).
+Playwright Python dependencies and the Chromium browser are checked and prepared automatically by the interface. This initial download needs internet access. The application installs missing Python packages into the Python interpreter used by the launcher.
 
-## Requirements
+### Start the application
 
-- Python 3.12 or newer
-- GitHub CLI (`gh`), authenticated with permission to manage Actions secrets in this repository
-- A Zoom invitation that is allowed to join through the browser
+Double-click **`Запустить Zoom Attendance.bat`** in the repository folder. It launches the local server without a visible console and opens the management page in the browser.
 
-## Configure meetings
+1. Enter one or more meeting invitations. The form supports weekly meetings (time plus weekdays) and one-time meetings (date and time).
+2. Set the time zone, duration, early-join window, late-start grace, participant display name and optional separate passcode. Defaults and ranges match the existing script.
+3. Choose which meeting should be joined immediately after saving.
+4. In the GitHub section, use the existing GitHub CLI login when available. Otherwise, click **Authorize through GitHub** and confirm the one-time device code in the browser. The application never asks for a GitHub token or password.
+5. Leave **Remember new sign-in on this computer** checked to keep a new CLI session for later launches. When unchecked, a new login is stored in a temporary CLI configuration and removed after the schedule is saved. If an existing GitHub CLI session is already present, it is reused and is not logged out.
+6. Click **Save schedule and connect now**.
 
-1. Clone this repository and open a terminal in the repository directory.
-2. Create and activate a virtual environment.
-3. Install dependencies: `python -m pip install -r requirements.txt`.
-4. Install and authenticate GitHub CLI: `gh auth login`.
-5. Run `python configure_meetings.py`.
-6. Enter each invitation URL at the hidden prompt. The URL is not echoed to the terminal.
-7. Choose either a recurring time (`HH:MM`) and weekdays, or a one-time date (`YYYY-MM-DD HH:MM`).
-8. Enter duration, join lead time, late-start grace period, and the Zoom display name. Display name and separate passcode are also entered through hidden prompts.
-9. The wizard sends the JSON directly to `gh secret set` through standard input. It does not write a local configuration file.
+The application validates the fields, writes the complete meeting list to the repository Actions secret `ZOOM_MEETINGS_JSON`, then calls the existing Zoom join flow for the selected meeting. The immediate local join starts now and uses the selected meeting's configured duration; the start time and weekdays/date are retained in the secret for future scheduled Actions runs.
 
-The wizard finds the target repository from the current Git working directory. Run it from the intended repository. The secret is named `ZOOM_MEETINGS_JSON`.
+**Important:** Each submission replaces the entire `ZOOM_MEETINGS_JSON` secret. Add every meeting you want to keep in the automation schedule before saving. GitHub does not let the application read the value of an existing secret back, so it cannot pre-fill the prior schedule.
 
-## Schedule format
+The target repository is determined from the checked-out project folder through `gh repo view`. The authenticated GitHub account must have permission to manage Actions secrets in that repository. If the secret update fails, the interface shows a safe error explanation without printing the invitation URL or passcode.
 
-The time zone defaults to `Europe/Kyiv`. A recurring entry has this shape:
+## Privacy and security
 
-```json
-{
-  "timezone": "Europe/Kyiv",
-  "meetings": [
-    {
-      "zoom_url": "https://zoom.us/j/12345678901?pwd=REDACTED",
-      "start": "09:00",
-      "days": ["mon", "wed", "fri"],
-      "duration_min": 60,
-      "join_lead_min": 5,
-      "join_grace_min": 5,
-      "display_name": "Guest"
-    }
-  ]
-}
-```
+- Invitation URLs, participant names, passcodes and full configuration values are not written to application logs.
+- Configuration is kept in memory while the local join runs and sent to `gh secret set` through standard input. The application does not create a local `config.json`.
+- The local server binds to `127.0.0.1` only and uses a per-process request token.
+- The log file is `logs/zoom.log`; it rotates at 2 MB and keeps up to five archived files.
+- GitHub CLI stores a successful persistent login in the system credential store when available. If no credential store is available, GitHub CLI may fall back to a local plain-text config file. See the [GitHub CLI login documentation](https://cli.github.com/manual/gh_auth_login).
+- This repository is public. GitHub Actions logs and run metadata are public; do not put confidential values in workflow logs.
 
-For a one-time meeting, set `start` to a date and time such as `2027-01-12 09:00` and omit `days`. Keep this example redacted; never commit a real invite URL or passcode.
+## Current configuration schema
 
-The supported duration is 1–180 minutes. Join lead and grace periods are each limited to 0–15 minutes. Because the workflow checks every five minutes, use a combined lead-plus-grace window of at least five minutes so a poll can land inside the window. Up to 100 meetings can be stored in one secret, subject to GitHub's secret size limit.
+Each meeting uses the existing fields:
+
+| Field | Meaning | Accepted values |
+|---|---|---|
+| `zoom_url` | Zoom invitation URL | HTTPS, host `zoom.us`, `zoom.com` or `zoomgov.com` |
+| `start` | Start time | `HH:MM` weekly, or `YYYY-MM-DD HH:MM` once |
+| `days` | Days for weekly meetings | Any non-empty combination of mon–sun; empty for one-time meetings |
+| `duration_min` | Session duration | 1–180 minutes |
+| `join_lead_min` | Early join window | 0–15 minutes |
+| `join_grace_min` | Late-start grace | 0–15 minutes |
+| `display_name` | Name shown in Zoom | Up to 64 characters; defaults to Guest |
+| `passcode` | Separate meeting passcode | Optional, up to 64 characters |
+
+The time zone defaults to `Europe/Kyiv`. The project supports up to 100 meetings, subject to the GitHub Actions secret size limit (48 KB). Because the workflow checks every five minutes, use a combined lead-plus-grace window of at least five minutes to allow a poll to land inside the window.
 
 ## Automation behavior
 
-- The workflow polls every five minutes and checks the schedule in `Europe/Kyiv` (or the configured time zone).
-- Chromium and Playwright are installed only when a meeting is due.
-- The meeting URL is read only from the repository secret at runtime.
-- A workflow concurrency lock prevents overlapping runs from starting duplicate browser sessions.
-- One runner can attend only one meeting at a time. Simultaneous or overlapping sessions are not supported.
-- Scheduled GitHub Actions can be delayed by platform load. In public repositories, scheduled workflows are automatically disabled after 60 days without repository activity; check the Actions tab if the schedule stops running. See [GitHub's schedule event documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-triggers-workflows).
+- GitHub Actions checks the saved schedule every five minutes.
+- Playwright and Chromium are installed in the GitHub runner only when a meeting is due.
+- The attendance workflow reads meeting settings only from the repository secret `ZOOM_MEETINGS_JSON`.
+- A concurrency lock prevents overlapping scheduled browser sessions.
+- One runner can attend only one meeting at a time. Simultaneous or overlapping meetings are not supported.
+- Scheduled GitHub Actions can be delayed by platform load. Public repositories' scheduled workflows can be disabled after 60 days without repository activity. See [GitHub's schedule event documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-triggers-workflows).
 
 ## Zoom limitations
 
-The host must allow browser joining. The automation does not bypass CAPTCHA, authentication, waiting rooms, registration, or host restrictions.
+The host must allow browser joining. The automation does not bypass CAPTCHA, authentication, waiting rooms, registration or host restrictions. The UI reports the script's observed browser states, but cannot guarantee that a host will admit the participant from a waiting room.
 
-## Local tests
+## Logs and tests
+
+The local panel includes severity filtering, text search, copy-all and copy-filtered actions, plus a clear-display control that does not delete the log file.
+
+Run the unit tests with:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-## Локальная панель Windows
-
-Для обычного запуска без открытой консоли используйте файл `Запустить Zoom Attendance.bat` в корне проекта. Он запускает локальную панель через `pythonw.exe` и автоматически открывает браузер по адресу `http://127.0.0.1:8765`.
-
-Перед первым запуском установите Python 3.12+, откройте PowerShell в папке проекта один раз и выполните `py -m pip install -r requirements.txt`. Для ручного запуска встречи положите локальный `config.json` в корень проекта (он исключён из Git). Панель не показывает URL приглашения, имя участника или код доступа. Ручной запуск доступен только при наличии локальной конфигурации. Планировщик GitHub Actions продолжает использовать секрет `ZOOM_MEETINGS_JSON` независимо от локальной панели.
-
-Журнал хранится в `logs/zoom.log`, автоматически ротируется (до пяти архивов по 2 МБ). В панели доступны поиск, фильтр по уровню, копирование всех или отфильтрованных записей и очистка только отображения. Для остановки панели закройте её процесс через Диспетчер задач; браузерную вкладку можно закрыть отдельно.
+The legacy `configure_meetings.py` setup wizard remains available for terminal-based configuration, but is not required when using the Windows interface.
