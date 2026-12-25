@@ -10,13 +10,13 @@ The daily workflow is the graphical interface. You do not need to edit JSON file
 
 - Install Python 3.12 or newer.
 - Install [GitHub CLI](https://cli.github.com/). The application uses its existing authenticated session or starts its browser-based login flow from the interface.
-- Clone this repository to the computer.
+- Download the repository ZIP or clone it. Git is not required to run the Windows app. The launcher selects an installed Python 3.12+ interpreter and opens a fresh browser tab.
 
 Playwright Python dependencies and the Chromium browser are checked and prepared automatically by the interface. This initial download needs internet access. The application installs missing Python packages into the Python interpreter used by the launcher.
 
 ### Start the application
 
-Double-click **`Запустить Zoom Attendance.bat`** in the repository folder. It launches the local server without a visible console and opens the management page in the browser.
+Double-click **`Запустить Zoom Attendance.bat`** in the extracted repository folder. It selects Python 3.12 or newer, closes any older app process launched from that same folder, launches the local server without a visible console and opens a new browser tab. The build identifier is shown under the app title so an old tab can be distinguished from the current process.
 
 1. Paste a whole Zoom invitation into the **Приглашение Zoom** field of a meeting card (see [Invitation recognition](#invitation-recognition)), or fill the fields by hand. The form supports weekly meetings (time plus weekdays) and one-time meetings (date and time).
 2. Set the time zone, duration, early-join window, late-start grace, participant display name and optional separate passcode. Defaults and ranges match the existing script.
@@ -29,7 +29,7 @@ The application validates the fields, writes the complete meeting list to the re
 
 **Important:** Each submission replaces the entire `ZOOM_MEETINGS_JSON` secret. Add every meeting you want to keep in the automation schedule before saving. GitHub does not let the application read the value of an existing secret back, so it cannot pre-fill the prior schedule.
 
-The target repository is detected automatically when the app is launched from a Git clone. If you use a ZIP download or a folder without Git metadata, enter the repository as `owner/name` in the GitHub section of the interface (for example, `nddovatok/zoom`). The non-sensitive repository name is remembered by the browser for later launches. The authenticated GitHub account must have permission to manage Actions secrets in that repository. If the secret update fails, the interface shows a safe error explanation without printing the invitation URL or passcode.
+The target repository is detected automatically when the app is launched from a Git clone. With a ZIP download or a folder without Git metadata, the repository field defaults to `nddovatok/zoom`; change it only when using a fork or another repository. The non-sensitive repository name is remembered by the browser for later launches. The authenticated GitHub account must have permission to manage Actions secrets in that repository. If the secret update fails, the interface shows a safe error explanation without printing the invitation URL or passcode.
 
 ## Invitation recognition
 
