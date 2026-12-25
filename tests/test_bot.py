@@ -285,6 +285,41 @@ class BrowserJoinHelperTests(unittest.TestCase):
         self.assertTrue(_dismiss_zoom_app_prompt(self.Context([page_with_prompt])))
         self.assertTrue(cancel.clicked)
 
+    def test_web_client_url_keeps_host_and_query(self):
+        from bot import _web_client_url
+
+        self.assertEqual(
+            _web_client_url("https://us02web.zoom.us/j/12345678901?pwd=abc#x"),
+            "https://us02web.zoom.us/wc/join/12345678901?pwd=abc",
+        )
+
+    def test_web_client_url_is_not_guessed_for_other_links(self):
+        from bot import _web_client_url
+
+        for url in ("https://zoom.us/my/room", "https://zoom.us/w/12345678901", "https://zoom.us/j/abc"):
+            with self.subTest(url=url):
+                self.assertIsNone(_web_client_url(url))
+
+
+class ManualJoinTests(unittest.TestCase):
+    def test_manual_join_does_not_require_a_nearby_scheduled_day(self):
+        import sys
+        from unittest import mock
+
+        import bot
+
+        config = validate_config(
+            {"meetings": [{"zoom_url": "https://zoom.us/j/12345678901", "start": "09:00", "days": ["mon"]}]}
+        )
+        friday = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Europe/Kyiv"))
+        # A missing Playwright module stops the call right after the schedule handling.
+        with mock.patch.object(bot, "datetime", wraps=datetime) as clock, mock.patch.dict(
+            sys.modules, {"playwright.sync_api": None}
+        ):
+            clock.now.return_value = friday
+            with self.assertRaisesRegex(RuntimeError, "Browser dependency"):
+                bot.join_meeting(config, 0, manual=True)
+
 
 if __name__ == "__main__":
     unittest.main()

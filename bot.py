@@ -4,12 +4,14 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import time
+from contextlib import ExitStack
 from datetime import datetime, time as clock_time, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 WEEKDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
@@ -221,6 +223,30 @@ ZOOM_CANCEL_SELECTORS = [
     "a:has-text('Cancel')",
     "text=/^\\s*Cancel\\s*$/i",
 ]
+ZOOM_LAUNCH_SELECTORS = [
+    "button:has-text('Launch Meeting')",
+    "a:has-text('Launch Meeting')",
+    "[role='button']:has-text('Launch Meeting')",
+]
+# Fixed labels only: page text itself is never logged.
+ZOOM_PAGE_PROBLEMS = [
+    ("ссылка или идентификатор встречи недействительны", ["text=/meeting link is invalid|invalid meeting id|meeting ID is not valid/i"]),
+    ("требуется вход в учётную запись Zoom", ["text=/sign in to join|authorized attendees/i"]),
+    ("требуется регистрация", ["text=/(meeting|webinar) registration/i"]),
+    ("есть проверка CAPTCHA", ["iframe[src*='captcha' i]", "text=/verify you are (a )?human/i"]),
+    ("показаны условия использования, требующие согласия", ["button:has-text('I Agree')"]),
+    ("браузер не поддерживается", ["text=/browser is not supported|unsupported browser/i"]),
+    ("неверный код доступа", ["text=/(wrong|incorrect) (meeting )?passcode|passcode (is )?(wrong|incorrect)/i"]),
+]
+
+
+def _web_client_url(url: str) -> str | None:
+    """Return the Zoom web client address for a standard /j/<id> invitation."""
+    parsed = urlsplit(url)
+    match = re.fullmatch(r"/j/(\d{9,12})/?", parsed.path)
+    if match is None:
+        return None
+    return urlunsplit(("https", parsed.netloc, f"/wc/join/{match.group(1)}", parsed.query, ""))
 
 
 def _first_visible(page: Any, selectors: list[str]) -> Any | None:
@@ -307,6 +333,23 @@ def _fill_first(page: Any, selectors: list[str], value: str) -> bool:
         return False
 
 
+def _log_page_problems(context: Any) -> None:
+    try:
+        pages = list(context.pages)
+    except Exception:
+        return
+    for label, selectors in ZOOM_PAGE_PROBLEMS:
+        if any(_first_visible(candidate, selectors) is not None for candidate in pages):
+            logger.error("Обнаружено на странице Zoom: %s.", label)
+
+
+def _close_quietly(resource: Any, failure_message: str) -> None:
+    try:
+        resource.close()
+    except Exception as exc:
+        logger.error(failure_message, type(exc).__name__)
+
+
 def _scheduled_datetime(config: dict[str, Any], meeting: dict[str, Any], now: datetime) -> datetime:
     zone = ZoneInfo(config["timezone"])
     current = _localize(now, zone)
@@ -323,9 +366,13 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
         raise ConfigError("Configuration is invalid.")
 
     meeting = config["meetings"][meeting_index]
-    now = datetime.now(ZoneInfo(config["timezone"]))
-    scheduled = _scheduled_datetime(config, meeting, now)
-    end_timestamp = (time.time() + meeting["duration_min"] * 60) if manual else (scheduled + timedelta(minutes=meeting["duration_min"])).timestamp()
+    if manual:
+        # A manual join is allowed on any day, so it must not depend on the schedule.
+        end_timestamp = time.time() + meeting["duration_min"] * 60
+    else:
+        now = datetime.now(ZoneInfo(config["timezone"]))
+        scheduled = _scheduled_datetime(config, meeting, now)
+        end_timestamp = (scheduled + timedelta(minutes=meeting["duration_min"])).timestamp()
 
     try:
         from playwright.sync_api import sync_playwright
@@ -333,22 +380,23 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
         raise RuntimeError("Browser dependency is unavailable.") from None
 
     stage = "starting Playwright"
-    browser = None
-    context = None
     logger.info("Начало браузерной сессии.")
 
     try:
-        with sync_playwright() as playwright:
+        with sync_playwright() as playwright, ExitStack() as cleanup:
             stage = "launching Chromium"
             logger.info("Запуск Chromium.")
             browser = playwright.chromium.launch(
                 headless=True,
                 args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
+            cleanup.callback(_close_quietly, browser, "Не удалось закрыть браузер (%s).")
             logger.info("Chromium запущен.")
 
             stage = "creating browser context"
             context = browser.new_context(permissions=[])
+            cleanup.callback(_close_quietly, context, "Не удалось закрыть контекст браузера (%s).")
+            cleanup.push(lambda exc_type, *_: _log_page_problems(context) if exc_type else None)
             page = context.new_page()
             logger.info("Контекст браузера создан.")
 
@@ -372,6 +420,29 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
                     context,
                     ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
                     timeout_ms=15000,
+                )
+
+            if entry_page is None:
+                # Zoom may reveal the browser link only after "Launch Meeting" is clicked.
+                launch_page, _launch_locator = _wait_for_visible(context, ZOOM_LAUNCH_SELECTORS, timeout_ms=0)
+                if launch_page is not None and _click_first(launch_page, ZOOM_LAUNCH_SELECTORS):
+                    logger.info("Нажата кнопка «Launch Meeting».")
+                    _dismiss_zoom_app_prompt(context)
+                    entry_page, _entry_locator = _wait_for_visible(
+                        context,
+                        ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
+                        timeout_ms=15000,
+                    )
+
+            web_client_url = _web_client_url(meeting["zoom_url"])
+            if entry_page is None and web_client_url is not None:
+                stage = "opening Zoom web client directly"
+                logger.info("Ссылка входа через браузер не появилась; открывается веб-клиент Zoom напрямую.")
+                page.goto(web_client_url, wait_until="domcontentloaded", timeout=60000)
+                entry_page, _entry_locator = _wait_for_visible(
+                    context,
+                    ZOOM_NAME_SELECTORS + ZOOM_BROWSER_JOIN_SELECTORS,
+                    timeout_ms=30000,
                 )
 
             if entry_page is None:
@@ -486,19 +557,11 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
     except Exception as exc:
         # Log only a fixed stage label and exception class. Never print exception text,
         # page content, URLs, meeting IDs, names, or passcodes.
+        network_error = re.search(r"net::ERR_[A-Z_]+", str(exc))
+        if network_error:
+            logger.error("Код сетевой ошибки браузера: %s.", network_error.group(0))
         logger.error("Ошибка на этапе «%s» (%s).\n%s", stage, type(exc).__name__, "".join(__import__("traceback").format_tb(exc.__traceback__)))
         raise
-    finally:
-        if context is not None:
-            try:
-                context.close()
-            except Exception as exc:
-                logger.error("Не удалось закрыть контекст браузера (%s).", type(exc).__name__)
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception as exc:
-                logger.error("Не удалось закрыть браузер (%s).", type(exc).__name__)
 
 
 def main(argv: list[str] | None = None) -> int:

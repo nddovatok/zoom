@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: "3-59/5 * * * *"
   workflow_dispatch:
+    inputs:
+      join_now:
+        description: "Connect immediately (ignore the schedule)"
+        type: boolean
+        default: true
+      meeting_number:
+        description: "Meeting number in the saved list (starting at 1)"
+        type: string
+        default: "1"
 
 permissions:
   contents: read
@@ -27,9 +36,23 @@ jobs:
         id: schedule
         env:
           ZOOM_MEETINGS_JSON: ${{ secrets.ZOOM_MEETINGS_JSON }}
+          JOIN_NOW: ${{ inputs.join_now }}
+          MEETING_NUMBER: ${{ inputs.meeting_number }}
         run: |
           if [ -z "$ZOOM_MEETINGS_JSON" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::Repository secret ZOOM_MEETINGS_JSON is not set."
+              exit 1
+            fi
+            echo "::warning::Repository secret ZOOM_MEETINGS_JSON is not set; nothing to join."
             echo "due=false" >> "$GITHUB_OUTPUT"
+          elif [ "$JOIN_NOW" = "true" ]; then
+            if ! [[ "$MEETING_NUMBER" =~ ^[1-9][0-9]{0,2}$ ]]; then
+              echo "::error::meeting_number must be a whole number starting at 1."
+              exit 1
+            fi
+            echo "due=true" >> "$GITHUB_OUTPUT"
+            echo "meeting_index=$((MEETING_NUMBER - 1))" >> "$GITHUB_OUTPUT"
           else
             python bot.py --check
           fi
@@ -43,4 +66,10 @@ jobs:
         env:
           ZOOM_MEETINGS_JSON: ${{ secrets.ZOOM_MEETINGS_JSON }}
           ZOOM_MEETING_INDEX: ${{ steps.schedule.outputs.meeting_index }}
-        run: python bot.py
+          JOIN_NOW: ${{ inputs.join_now }}
+        run: |
+          if [ "$JOIN_NOW" = "true" ]; then
+            python bot.py --run-now --meeting-index "$ZOOM_MEETING_INDEX"
+          else
+            python bot.py
+          fi

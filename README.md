@@ -59,7 +59,8 @@ The time zone defaults to `Europe/Kyiv`. The project supports up to 100 meetings
 
 ## Automation behavior
 
-- GitHub Actions checks the saved schedule every five minutes.
+- The workflow asks GitHub to check the saved schedule every five minutes. GitHub does not guarantee this: runs can be delayed by hours or dropped, so a scheduled meeting can be missed. For a meeting that must not be missed, start the workflow manually or trigger `workflow_dispatch` from an external scheduler.
+- To connect immediately, open **Actions → Zoom attendance → Run workflow**, keep **Connect immediately** checked and enter the meeting number (starting at 1). Uncheck it to run the normal schedule check.
 - Playwright and Chromium are installed in the GitHub runner only when a meeting is due.
 - The attendance workflow reads meeting settings only from the repository secret `ZOOM_MEETINGS_JSON`.
 - A concurrency lock prevents overlapping scheduled browser sessions.
@@ -68,7 +69,7 @@ The time zone defaults to `Europe/Kyiv`. The project supports up to 100 meetings
 
 ## Zoom limitations
 
-The host must allow browser joining. The automation does not bypass CAPTCHA, authentication, waiting rooms, registration or host restrictions. The UI reports the script's observed browser states, but cannot guarantee that a host will admit the participant from a waiting room.
+If the invitation page shows no browser link, the script clicks **Launch Meeting** and then, for standard `/j/<meeting id>` links, opens the Zoom web client address `/wc/join/<meeting id>`. The host must allow browser joining. The automation does not bypass CAPTCHA, authentication, waiting rooms, registration or host restrictions. The UI reports the script's observed browser states, but cannot guarantee that a host will admit the participant from a waiting room.
 
 ## Logs and tests
 
