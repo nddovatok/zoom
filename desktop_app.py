@@ -144,7 +144,9 @@ function collectConfig(){
   if(!c.querySelector(".zoom-url").value.trim())throw Error("Укажите ссылку Zoom для встречи №"+(i+1)+".");
   if(!time)throw Error("Укажите время начала встречи №"+(i+1)+".");if(once&&!date)throw Error("Укажите дату встречи №"+(i+1)+".");
   const days=[...c.querySelectorAll("[data-day]:checked")].map(x=>x.dataset.day);if(!once&&!days.length)throw Error("Выберите дни недели встречи №"+(i+1)+".");
-  const duration=Number(c.querySelector(".duration").value),lead=Number(c.querySelector(".lead").value),grace=Number(c.querySelector(".grace").value);
+  const durationRaw=c.querySelector(".duration").value.trim(),leadRaw=c.querySelector(".lead").value.trim(),graceRaw=c.querySelector(".grace").value.trim();
+  if(!durationRaw||!leadRaw||!graceRaw)throw Error("Заполните числовые параметры встречи №"+(i+1)+".");
+  const duration=Number(durationRaw),lead=Number(leadRaw),grace=Number(graceRaw);
   if(!Number.isInteger(duration)||duration<1||duration>180)throw Error("Продолжительность встречи №"+(i+1)+" должна быть от 1 до 180 минут.");
   if(!Number.isInteger(lead)||lead<0||lead>15||!Number.isInteger(grace)||grace<0||grace>15)throw Error("Интервалы подключения встречи №"+(i+1)+" должны быть от 0 до 15 минут.");
   return {zoom_url:c.querySelector(".zoom-url").value.trim(),start:once?(date+" "+time):time,days:once?[]:days,duration_min:duration,join_lead_min:lead,join_grace_min:grace,display_name:c.querySelector(".display-name").value.trim()||"Guest",passcode:c.querySelector(".passcode").value};
