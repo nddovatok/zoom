@@ -115,7 +115,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 <script>
 const token="__TOKEN__", defaultRepository="__DEFAULT_REPOSITORY__", $=id=>document.getElementById(id);
 let lastJobUpdate=0,allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
-try{$("repository").value=localStorage.getItem("zoomAttendance.repository")||"";}catch(_){}
+try{$("repository").value=localStorage.getItem("zoomAttendance.repository")||defaultRepository;}catch(_){$("repository").value=defaultRepository;}
 $("repository").addEventListener("change",()=>{try{localStorage.setItem("zoomAttendance.repository",$("repository").value.trim());}catch(_){}});
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{"Content-Type":"application/json","X-Local-Token":token,...(options.headers||{})}});let d={};try{d=await r.json();}catch(_){}if(!r.ok)throw Error(d.message||d.error||("HTTP "+r.status));return d;}
@@ -186,7 +186,7 @@ async function refreshAuth(){
   const d=await api("/api/auth/status");ghInstalled=d.gh_installed;authenticated=d.authenticated;runtimeReady=!!d.runtime_ready;
   $("appStatus").textContent=d.runtime_message||"Подготовка среды…";$("appStatus").className="pill "+(runtimeReady?"good":(d.runtime_status==="error"?"bad":""));$("retryRuntime").classList.toggle("hidden",d.runtime_status!=="error");
   $("authStatus").textContent=d.message;$("authStatus").className="pill "+(authenticated?"good":(!ghInstalled?"bad":""));
-  if(d.repo&&!$("repository").value.trim()){$("repository").value=d.repo;try{localStorage.setItem("zoomAttendance.repository",d.repo);}catch(_){}}else if(!d.repo&&!$("repository").value.trim()){$("repository").value=defaultRepository;}
+  if(d.repo&&(!$("repository").value.trim()||$("repository").value.trim()===defaultRepository)){$("repository").value=d.repo;try{localStorage.setItem("zoomAttendance.repository",d.repo);}catch(_){}}
   $("repoName").textContent=d.repo?"Автоматически определён: "+d.repo:($("repository").value.trim()?"Будет использован указанный репозиторий.":"Репозиторий пока не определён — укажите owner/name.");$("authMessage").textContent=d.detail||"";
   $("loginButton").disabled=authenticated||!ghInstalled||d.state==="authorizing";$("loginButton").textContent=authenticated?"GitHub авторизован":(d.state==="authorizing"?"Ожидается подтверждение…":"Авторизовать через GitHub");
   $("installGh").classList.toggle("hidden",ghInstalled);$("deviceBox").classList.toggle("hidden",!d.device_code);$("deviceCode").textContent=d.device_code||"";
