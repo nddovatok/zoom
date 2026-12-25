@@ -385,7 +385,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
                 stage = "opening browser join form"
                 browser_join_clicked = _click_first(entry_page, ZOOM_BROWSER_JOIN_SELECTORS)
                 if not browser_join_clicked and _dismiss_zoom_app_prompt(context):
-                    print("Diagnostic: Zoom application prompt dismissed.", flush=True)
+                    logger.info("Закрыто предложение открыть приложение Zoom.")
                     join_page, _join_locator = _wait_for_visible(
                         context,
                         ZOOM_BROWSER_JOIN_SELECTORS,
