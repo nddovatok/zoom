@@ -18,7 +18,7 @@ Playwright Python dependencies and the Chromium browser are checked and prepared
 
 Double-click **`Запустить Zoom Attendance.bat`** in the repository folder. It launches the local server without a visible console and opens the management page in the browser.
 
-1. Enter one or more meeting invitations. The form supports weekly meetings (time plus weekdays) and one-time meetings (date and time).
+1. Paste a whole Zoom invitation into the **Приглашение Zoom** field of a meeting card (see [Invitation recognition](#invitation-recognition)), or fill the fields by hand. The form supports weekly meetings (time plus weekdays) and one-time meetings (date and time).
 2. Set the time zone, duration, early-join window, late-start grace, participant display name and optional separate passcode. Defaults and ranges match the existing script.
 3. Choose which meeting should be joined immediately after saving.
 4. In the GitHub section, use the existing GitHub CLI login when available. Otherwise, click **Authorize through GitHub** and confirm the one-time device code in the browser. The application never asks for a GitHub token or password.
@@ -30,6 +30,20 @@ The application validates the fields, writes the complete meeting list to the re
 **Important:** Each submission replaces the entire `ZOOM_MEETINGS_JSON` secret. Add every meeting you want to keep in the automation schedule before saving. GitHub does not let the application read the value of an existing secret back, so it cannot pre-fill the prior schedule.
 
 The target repository is detected automatically when the app is launched from a Git clone. If you use a ZIP download or a folder without Git metadata, enter the repository as `owner/name` in the GitHub section of the interface (for example, `nddovatok/zoom`). The non-sensitive repository name is remembered by the browser for later launches. The authenticated GitHub account must have permission to manage Actions secrets in that repository. If the secret update fails, the interface shows a safe error explanation without printing the invitation URL or passcode.
+
+## Invitation recognition
+
+The panel reads the standard English Zoom invitation (`… is inviting you to a scheduled Zoom meeting.`) as soon as it is pasted. Pasting multi-line invitation text into the link field works too.
+
+| Invitation line | Result |
+|---|---|
+| Join link (`/j/`, `/w/` or `/my/`) | Meeting link. The chat link (`/launch/jc/`) is ignored |
+| `Meeting ID` / `Webinar ID` | Checked against the link |
+| `Passcode` / `Password` | Passcode field |
+| `Time: Dec 25, 2026 03:30 AM Kyiv` | One-time date and time, converted to the schedule time zone |
+| `Topic` | Shown in the confirmation message only |
+
+Invalid input (no Zoom link, several meetings, mismatching ID, impossible date) is rejected with a message. Recurring meetings, unknown time zone labels and other time formats import the link and passcode and ask you to set the time by hand. Invitations in other languages are not supported: at most the link is read. Duration and display name are not part of an invitation; check them before saving.
 
 ## Privacy and security
 
@@ -69,13 +83,13 @@ The time zone defaults to `Europe/Kyiv`. The project supports up to 100 meetings
 
 ## Zoom limitations
 
-If the invitation page shows no browser link, the script clicks **Launch Meeting** and then, for standard `/j/<meeting id>` links, opens the Zoom web client address `/wc/join/<meeting id>`. The host must allow browser joining. The automation does not bypass CAPTCHA, authentication, waiting rooms, registration or host restrictions. The UI reports the script's observed browser states, but cannot guarantee that a host will admit the participant from a waiting room.
+If the invitation page shows no browser link, the script clicks **Launch Meeting** and then, for standard `/j/<meeting id>` links, opens the web client at `app.zoom.us/wc/<meeting id>/join` (`/wc/join/<meeting id>` on ZoomGov). It joins without a camera or microphone. The host must allow browser joining. The automation does not bypass CAPTCHA, authentication, waiting rooms, registration or host restrictions. The UI reports the script's observed browser states, but cannot guarantee that a host will admit the participant from a waiting room.
 
 ## Logs and tests
 
 The local panel includes severity filtering, text search, copy-all and copy-filtered actions, plus a clear-display control that does not delete the log file.
 
-Run the unit tests with:
+Run the tests with (the browser tests are skipped unless Chromium is installed with `python -m playwright install chromium`):
 
 ```bash
 python -m unittest discover -s tests -v

@@ -39,7 +39,7 @@ def build_config() -> dict:
         zoom_url = getpass.getpass("Zoom invitation URL (hidden input): ").strip()
         start = ask("Start time (HH:MM weekly, or YYYY-MM-DD HH:MM once)")
         days = []
-        if len(start) == 5:
+        if " " not in start:  # weekly: "HH:MM" or "H:MM"
             raw_days = ask("Days (mon,tue,wed,thu,fri,sat,sun)", "mon,tue,wed,thu,fri")
             days = [part.strip().lower() for part in raw_days.split(",") if part.strip()]
         duration = ask_int("Duration in minutes", 60, 1, 180)
