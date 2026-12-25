@@ -1,5 +1,11 @@
+import json
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
+import desktop_app
 from desktop_app import DEVICE_CODE_RE, _friendly_gh_error, validate_submission
 
 
@@ -66,6 +72,41 @@ class DesktopSubmissionTests(unittest.TestCase):
         message = _friendly_gh_error("HTTP 403: resource not accessible " + secret)
         self.assertIn("недостаточно прав", message)
         self.assertNotIn(secret, message)
+
+
+
+class LocalDashboardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), desktop_app.Handler)
+        desktop_app.PORT = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base_url = "http://127.0.0.1:" + str(desktop_app.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=3)
+
+    def test_dashboard_page_renders_without_local_config_file(self):
+        with urlopen(self.base_url + "/", timeout=3) as response:
+            body = response.read().decode("utf-8")
+        self.assertIn("Параметры конференции", body)
+        self.assertIn("Авторизовать через GitHub", body)
+        self.assertIn("Сохранить расписание и подключиться сейчас", body)
+
+    def test_private_api_rejects_missing_local_token(self):
+        with self.assertRaises(HTTPError):
+            urlopen(self.base_url + "/api/state", timeout=3)
+
+    def test_private_api_returns_job_state_with_local_token(self):
+        request = Request(self.base_url + "/api/state", headers={"X-Local-Token": desktop_app.TOKEN})
+        with urlopen(request, timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertIn("status", data)
+        self.assertIn("active", data)
 
 
 if __name__ == "__main__":
