@@ -371,6 +371,9 @@ def start_authentication(remember: bool) -> dict[str, object]:
         env["GH_CONFIG_DIR"] = temp.name
     command = [gh, "auth", "login", "--hostname", "github.com", "--web",
                "--git-protocol", "https", "--skip-ssh-key"]
+    if not remember:
+        # Force the credential into the temporary GH_CONFIG_DIR rather than the OS keychain.
+        command.append("--insecure-storage")
     try:
         process = subprocess.Popen(
             command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
