@@ -45,6 +45,18 @@ The panel reads the standard English Zoom invitation (`… is inviting you to a 
 
 Invalid input (no Zoom link, several meetings, mismatching ID, impossible date) is rejected with a message. Recurring meetings, unknown time zone labels and other time formats import the link and passcode and ask you to set the time by hand. Invitations in other languages are not supported: at most the link is read. Duration and display name are not part of an invitation; check them before saving.
 
+## Zoom join state and diagnostics
+
+The desktop panel launches Chromium in a visible window. This allows a user to complete a genuine Zoom verification challenge if one is shown; the automation does not solve or bypass CAPTCHA. Camera and microphone browser permissions remain disabled, and the Zoom option to continue without them is selected when displayed.
+
+After clicking Join, the bot distinguishes an actual meeting (meeting controls such as Leave/audio controls) from the waiting room. A waiting room is not reported as a successful connection. The bot waits for the host to admit the participant until the configured session window ends. It can also detect a passcode prompt that appears after the initial Join click, including in a popup or child frame; it fills the code if one was parsed or supplied. If no code is available, it stops with an explicit diagnostic rather than waiting silently.
+
+The local log records redacted page/frame navigation, DOM selectors and element metadata for interactions, Zoom status/error messages, browser console errors, failed requests and HTTP error responses. Query strings, passcodes, email addresses and long numeric meeting identifiers are redacted. On failures and timeouts, screenshots are saved in diagnostics/screenshots/; form inputs and textareas are masked. Screenshots can still contain names or conference information displayed elsewhere on the page, so inspect them before sharing. The diagnostics folder is local and is not committed.
+
+## Automatic application updates
+
+The app checks the public repository version on startup and every six hours. When a newer version exists, it downloads the repository ZIP, waits for any active meeting or GitHub login to finish, stages the update, stops the old local server and starts the updated Python process. The browser page retries/reloads automatically after the server restarts. A computer reboot and Git installation are not required. If GitHub is unreachable or the update cannot be applied, the current version keeps running and retries later. Keep the extracted application folder writable by the current Windows account.
+
 ## Privacy and security
 
 - Invitation URLs, participant names, passcodes and full configuration values are not written to application logs.
@@ -87,7 +99,7 @@ If the invitation page shows no browser link, the script clicks **Launch Meeting
 
 ## Logs and tests
 
-The local panel includes severity filtering, text search, copy-all and copy-filtered actions, plus a clear-display control that does not delete the log file.
+The local panel includes severity filtering, text search, copy-all and copy-filtered actions, plus a clear-display control that does not delete the log file. Browser failures create masked screenshots in diagnostics/screenshots/ and add their paths to the log.
 
 Run the tests with (the browser tests are skipped unless Chromium is installed with `python -m playwright install chromium`):
 
