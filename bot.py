@@ -793,7 +793,7 @@ def _scheduled_datetime(config: dict[str, Any], meeting: dict[str, Any], now: da
     return min(candidates, key=lambda scheduled: abs(current.timestamp() - scheduled.timestamp()))
 
 
-def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = False, headless: bool = True) -> None:
+def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = False, headless: bool = True) -> bool:
     if not 0 <= meeting_index < len(config["meetings"]):
         raise ConfigError("Configuration is invalid.")
 
