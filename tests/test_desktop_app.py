@@ -130,7 +130,8 @@ class LocalDashboardTests(unittest.TestCase):
             body = response.read().decode("utf-8")
         self.assertIn("Параметры конференции", body)
         self.assertIn("Приглашение Zoom — вставьте текст целиком", body)
-        self.assertIn("Сборка: 2026.12.25.2", body)
+        self.assertIn("Сборка: " + desktop_app.APP_BUILD, body)
+        self.assertIn('id="updateStatus"', body)
         self.assertIn("nddovatok/zoom", body)
         self.assertIn('id="repository"', body)
         self.assertIn("владелец/название", body)
@@ -147,6 +148,13 @@ class LocalDashboardTests(unittest.TestCase):
             data = json.loads(response.read().decode("utf-8"))
         self.assertIn("status", data)
         self.assertIn("active", data)
+
+    def test_update_status_api_returns_current_version(self):
+        request = Request(self.base_url + "/api/update", headers={"X-Local-Token": desktop_app.TOKEN})
+        with urlopen(request, timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertIn("status", data)
+        self.assertEqual(data["current_version"], desktop_app.APP_BUILD)
 
 
     def _post_invitation(self, text):
