@@ -671,7 +671,9 @@ def _monitor_updates(server: ThreadingHTTPServer) -> None:
                         job_active = JOB_ACTIVE
                     with AUTH_LOCK:
                         auth_active = AUTH_PROCESS is not None and AUTH_PROCESS.poll() is None
-                    if not job_active and not auth_active:
+                    with RUNTIME_LOCK:
+                        runtime_busy = RUNTIME_STATE["status"] in {"checking", "installing"}
+                    if not job_active and not auth_active and not runtime_busy:
                         break
                     _set_update_state(
                         status="waiting", current_version=current, latest_version=latest,
