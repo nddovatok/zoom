@@ -918,7 +918,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
             )
             if not joined:
                 logger.warning("Автоматическая сессия завершилась без подтверждённого допуска в конференцию.")
-                return
+                return False
 
             stage = "keeping confirmed meeting session open"
             logger.info("Сессия активна; контролирую состояние конференции до окончания времени.")
@@ -937,6 +937,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
                 except Exception:
                     time.sleep(2)
             logger.info("Сессия завершена по расписанию.")
+            return True
 
     except Exception as exc:
         # Log only a fixed stage label and exception class. Never print exception text,
