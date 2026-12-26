@@ -772,7 +772,7 @@ def _scheduled_datetime(config: dict[str, Any], meeting: dict[str, Any], now: da
     return min(candidates, key=lambda scheduled: abs(current.timestamp() - scheduled.timestamp()))
 
 
-def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = False) -> None:
+def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = False, headless: bool = True) -> None:
     if not 0 <= meeting_index < len(config["meetings"]):
         raise ConfigError("Configuration is invalid.")
 
@@ -798,7 +798,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
             stage = "launching Chromium"
             logger.info("Запуск Chromium.")
             browser = playwright.chromium.launch(
-                headless=True,
+                headless=headless,
                 args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
             cleanup.callback(_close_quietly, browser, "Не удалось закрыть браузер (%s).")
@@ -807,9 +807,13 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
             stage = "creating browser context"
             context = browser.new_context(permissions=[])
             cleanup.callback(_close_quietly, context, "Не удалось закрыть контекст браузера (%s).")
-            cleanup.push(lambda exc_type, *_: _log_page_problems(context) if exc_type else None)
+            cleanup.push(
+                lambda exc_type, *_: _diagnose_browser_failure(context, stage, exc_type)
+                if exc_type else None
+            )
             page = context.new_page()
-            logger.info("Контекст браузера создан.")
+            _attach_browser_diagnostics(context)
+            logger.info("Контекст браузера создан; разрешения камеры и микрофона отключены.")
 
             stage = "opening meeting page"
             page.goto(meeting["zoom_url"], wait_until="domcontentloaded", timeout=60000)
@@ -894,57 +898,44 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
                 raise RuntimeError("Zoom display-name field could not be filled.")
             logger.info("Поле имени участника заполнено.")
 
-            passcode_filled = False
+            stage = "finding and filling passcode field"
             if meeting["passcode"]:
-                stage = "finding and filling passcode field"
-                passcode_filled = _fill_first(
-                    name_page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]
-                )
-                logger.info("Поле кода доступа заполнено." if passcode_filled else "Отдельное поле кода доступа пока не отображается.")
+                initial_passcode = _context_visible(context, ZOOM_PASSCODE_SELECTORS)
+                if initial_passcode:
+                    passcode_page, _passcode_locator = initial_passcode
+                    if not _fill_first(passcode_page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]):
+                        raise RuntimeError("Не удалось заполнить начальное поле кода доступа.")
+                    logger.info("Код доступа заполнен в форме предварительного входа.")
 
             stage = "submitting join form"
             if not _click_join(context, name_page):
                 raise RuntimeError("Zoom join button could not be clicked.")
-            logger.info("Кнопка входа нажата.")
+            logger.info("Кнопка входа нажата; ожидаю подтверждение состояния Zoom.")
 
-            passcode_pending = bool(meeting["passcode"]) and not passcode_filled
-            stage = "waiting for meeting or waiting room"
-            joined_or_waiting = False
-            join_deadline = time.monotonic() + STATE_TIMEOUT_S
-            while time.monotonic() < join_deadline:
-                state_page, _state_locator = _wait_for_visible(
-                    context,
-                    ZOOM_STATE_SELECTORS,
-                    timeout_ms=1000,
-                )
-                if state_page is not None:
-                    page = state_page
-                    joined_or_waiting = True
-                    break
-                _dismiss_media_prompt(context)
-                if not passcode_pending:
-                    continue
-                passcode_page, _passcode_locator = _wait_for_visible(
-                    context, ZOOM_PASSCODE_SELECTORS, timeout_ms=0
-                )
-                if passcode_page is None:
-                    continue
-                stage = "submitting separate passcode"
-                if not _fill_first(passcode_page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]):
-                    raise RuntimeError("Zoom passcode field could not be filled.")
-                if not _click_join(context, passcode_page):
-                    raise RuntimeError("Zoom passcode submission button could not be clicked.")
-                passcode_pending = False
-                logger.info("Отдельный код доступа отправлен.")
-                stage = "waiting for meeting or waiting room"
+            stage = "waiting for actual meeting admission"
+            joined = _wait_for_join_outcome(
+                context, meeting, end_timestamp, headless=headless
+            )
+            if not joined:
+                logger.warning("Автоматическая сессия завершилась без подтверждённого допуска в конференцию.")
+                return
 
-            if not joined_or_waiting:
-                raise RuntimeError("Meeting join could not be confirmed.")
-
-            logger.info("Подтверждён вход во встречу или комнату ожидания.")
-            stage = "keeping meeting session open"
+            stage = "keeping confirmed meeting session open"
+            logger.info("Сессия активна; контролирую состояние конференции до окончания времени.")
             while time.time() < end_timestamp:
-                page.wait_for_timeout(5000)
+                state, _, _ = _classify_zoom_state(context)
+                if state == "waiting_room":
+                    logger.warning("Соединение вернулось в комнату ожидания; вход в конференцию больше не подтверждён.")
+                    _log_dom_snapshot(context, "returned-to-waiting-room")
+                elif state in {"invalid_passcode", "authentication_required", "registration_required"}:
+                    logger.error("Во время сессии Zoom показал блокирующее состояние: %s.", state)
+                    _log_dom_snapshot(context, "session-blocked")
+                    _capture_diagnostics(context, "session-blocked")
+                    break
+                try:
+                    page.wait_for_timeout(2000)
+                except Exception:
+                    time.sleep(2)
             logger.info("Сессия завершена по расписанию.")
 
     except Exception as exc:
