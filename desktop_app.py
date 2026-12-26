@@ -640,6 +640,77 @@ def retry_runtime_preparation() -> None:
     threading.Thread(target=_prepare_runtime, daemon=True).start()
 
 
+def _set_update_state(**values: str) -> None:
+    with UPDATE_LOCK:
+        UPDATE_STATE.update(values)
+
+
+def _monitor_updates(server: ThreadingHTTPServer) -> None:
+    """Check GitHub periodically and restart safely after staging a ZIP update."""
+    while True:
+        delay = 6 * 60 * 60
+        try:
+            result = check_latest_version(timeout=15)
+            latest = str(result["latest_version"])
+            current = str(result["current_version"])
+            if not result["available"]:
+                _set_update_state(
+                    status="current", current_version=current, latest_version=latest,
+                    message=f"Установлена актуальная версия {current}.",
+                )
+                logger.info("Проверка обновлений завершена: версия %s актуальна.", current)
+            else:
+                _set_update_state(
+                    status="available", current_version=current, latest_version=latest,
+                    message=f"Найдена версия {latest}; обновление будет применено автоматически после завершения текущих операций.",
+                )
+                logger.info("Обнаружена новая версия приложения %s.", latest)
+
+                while True:
+                    with JOB_LOCK:
+                        job_active = JOB_ACTIVE
+                    with AUTH_LOCK:
+                        auth_active = AUTH_PROCESS is not None and AUTH_PROCESS.poll() is None
+                    if not job_active and not auth_active:
+                        break
+                    _set_update_state(
+                        status="waiting", current_version=current, latest_version=latest,
+                        message="Обновление ожидает завершения встречи или авторизации; работа не прерывается.",
+                    )
+                    time.sleep(10)
+
+                _set_update_state(
+                    status="downloading", current_version=current, latest_version=latest,
+                    message=f"Загрузка обновления {latest}…",
+                )
+                stage = stage_update(timeout=120)
+                staged_version = read_local_version(stage)
+                if staged_version == current:
+                    raise RuntimeError("Загруженный архив не содержит более новой версии.")
+                launch_updater(stage, ROOT, sys.executable, os.getpid())
+                _set_update_state(
+                    status="restarting", current_version=current, latest_version=staged_version,
+                    message=f"Установка версии {staged_version}; локальная панель перезапустится автоматически.",
+                )
+                logger.warning(
+                    "Начинается автоматическое обновление %s → %s; текущие задачи завершены.",
+                    current, staged_version,
+                )
+                threading.Thread(target=server.shutdown, daemon=True).start()
+                return
+        except Exception as exc:
+            delay = 30 * 60
+            _set_update_state(
+                status="error", current_version=APP_BUILD, latest_version=APP_BUILD,
+                message="Не удалось проверить или установить обновление; приложение продолжает работу.",
+            )
+            logger.warning(
+                "Автоматическое обновление недоступно (%s); повторная проверка позже.",
+                type(exc).__name__,
+            )
+        time.sleep(delay)
+
+
 def log_entries() -> list[dict[str, str]]:
     if not LOG_FILE.exists():
         return []
@@ -819,6 +890,7 @@ def main() -> None:
     server.daemon_threads = True
     PORT = int(server.server_address[1])
     threading.Thread(target=_prepare_runtime, daemon=True).start()
+    threading.Thread(target=_monitor_updates, args=(server,), daemon=True).start()
     url = "http://" + HOST + ":" + str(PORT) + "/"
     logger.info("Локальная панель запущена (сборка %s): %s", APP_BUILD, url)
     try:
