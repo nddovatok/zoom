@@ -385,7 +385,15 @@ def _log_dom_snapshot(context: Any, reason: str) -> None:
         except Exception:
             scopes = [("page", page)]
         for scope_name, scope in scopes:
-            for selector in ZOOM_MESSAGE_SELECTORS:
+            diagnostic_selectors = list(dict.fromkeys(
+                ZOOM_MESSAGE_SELECTORS
+                + ZOOM_WAITING_ROOM_SELECTORS
+                + ZOOM_INVALID_PASSCODE_SELECTORS
+                + ZOOM_CAPTCHA_SELECTORS
+                + ZOOM_AUTH_SELECTORS
+                + ZOOM_REGISTRATION_SELECTORS
+            ))
+            for selector in diagnostic_selectors:
                 try:
                     elements = scope.locator(selector)
                     for index in range(min(elements.count(), 4)):
@@ -437,8 +445,18 @@ def _attach_browser_diagnostics(context: Any) -> None:
         logger.info("Chromium: открыта вкладка URL=%s", _safe_url(getattr(page, "url", "")))
 
         def on_navigate(frame: Any) -> None:
-            if getattr(frame, "parent_frame", None) is None:
-                logger.info("Chromium navigation URL=%s", _safe_url(getattr(frame, "url", "")))
+            kind = "main-frame" if getattr(frame, "parent_frame", None) is None else "child-frame"
+            logger.info(
+                "Chromium navigation frame=%s name=%s URL=%s",
+                kind, _redact_text(getattr(frame, "name", ""), 80),
+                _safe_url(getattr(frame, "url", "")),
+            )
+
+        def on_domcontentloaded() -> None:
+            logger.info("Chromium document status=domcontentloaded URL=%s", _safe_url(page.url))
+
+        def on_load() -> None:
+            logger.info("Chromium document status=load URL=%s", _safe_url(page.url))
 
         def on_console(message: Any) -> None:
             level = getattr(message, "type", "log")
@@ -475,6 +493,9 @@ def _attach_browser_diagnostics(context: Any) -> None:
                 logger.warning("Не удалось закрыть JavaScript dialog (%s).", type(exc).__name__)
 
         page.on("framenavigated", on_navigate)
+        page.on("domcontentloaded", on_domcontentloaded)
+        page.on("load", on_load)
+        page.on("close", lambda: logger.info("Chromium tab closed URL=%s", _safe_url(getattr(page, "url", ""))))
         page.on("console", on_console)
         page.on("pageerror", lambda error: logger.warning(
             "Chromium page error: %s", _redact_text(error, 220)
