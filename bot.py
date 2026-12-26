@@ -331,7 +331,7 @@ def _find_first_visible(page: Any, selectors: list[str]) -> tuple[Any, str, str]
     try:
         main_frame = getattr(page, "main_frame", None)
         scopes.extend(
-            ("frame:" + _safe_url(frame.url), frame)
+            ("frame:" + _safe_url(getattr(frame, "url", "")), frame)
             for frame in page.frames if frame is not main_frame
         )
     except Exception:
@@ -379,7 +379,7 @@ def _log_dom_snapshot(context: Any, reason: str) -> None:
         logger.info("DOM page %d URL=%s", page_index, _safe_url(getattr(page, "url", "")))
         try:
             scopes = [("page", page)] + [
-                ("frame:" + _safe_url(frame.url), frame)
+                ("frame:" + _safe_url(getattr(frame, "url", "")), frame)
                 for frame in page.frames if frame is not page.main_frame
             ]
         except Exception:
