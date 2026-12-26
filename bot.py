@@ -303,23 +303,224 @@ def _web_client_url(url: str) -> str | None:
     return urlunsplit(("https", "app.zoom.us", f"/wc/{match.group(1)}/join", parsed.query, ""))
 
 
-def _first_visible(page: Any, selectors: list[str]) -> Any | None:
-    scopes = [page]
+def _safe_url(value: str) -> str:
+    """Return a log-safe URL without query strings, fragments or meeting IDs."""
+    try:
+        parsed = urlsplit(str(value))
+        host = (parsed.hostname or "").lower()
+        if not parsed.scheme or not host:
+            return "<unavailable-url>"
+        path = re.sub(r"\d{8,}", "<id>", parsed.path)
+        path = re.sub(r"(?i)(/wc/)[^/]+(/join)", r"\1<meeting-id>\2", path)
+        return f"{parsed.scheme}://{host}{path}"
+    except Exception:
+        return "<unavailable-url>"
+
+
+def _redact_text(value: object, limit: int = 260) -> str:
+    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+    text = re.sub(r"https?://[^\s<>\"']+", lambda match: _safe_url(match.group(0)), text)
+    text = re.sub(r"(?i)\b(passcode|password|pwd)(\s*[:=]\s*)\S+", r"\1\2<redacted>", text)
+    text = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<email>", text)
+    text = re.sub(r"(?<!\w)\d(?:[\d -]{7,}\d)(?!\w)", "<id>", text)
+    return text[:limit]
+
+
+def _find_first_visible(page: Any, selectors: list[str]) -> tuple[Any, str, str] | None:
+    scopes: list[tuple[str, Any]] = [("page", page)]
     try:
         main_frame = getattr(page, "main_frame", None)
-        scopes.extend(frame for frame in page.frames if frame is not main_frame)
+        scopes.extend(
+            ("frame:" + _safe_url(frame.url), frame)
+            for frame in page.frames if frame is not main_frame
+        )
     except Exception:
         pass
-
-    for scope in scopes:
+    for scope_name, scope in scopes:
         for selector in selectors:
             try:
                 locator = scope.locator(selector).first
                 if locator.count() and locator.is_visible():
-                    return locator
+                    return locator, selector, scope_name
             except Exception:
                 continue
     return None
+
+
+def _first_visible(page: Any, selectors: list[str]) -> Any | None:
+    found = _find_first_visible(page, selectors)
+    return found[0] if found else None
+
+
+def _locator_details(locator: Any) -> str:
+    try:
+        info = locator.evaluate("""el => ({
+            tag: (el.tagName || '').toLowerCase(),
+            type: el.getAttribute('type') || '',
+            id: el.id || '',
+            name: el.getAttribute('name') || '',
+            role: el.getAttribute('role') || '',
+            aria: el.getAttribute('aria-label') || '',
+            title: el.getAttribute('title') || '',
+            text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 160)
+        })""")
+        return _redact_text(json.dumps(info, ensure_ascii=False), 360)
+    except Exception:
+        return "element details unavailable"
+
+
+def _log_dom_snapshot(context: Any, reason: str) -> None:
+    try:
+        pages = list(context.pages)
+    except Exception:
+        pages = []
+    logger.info("DOM snapshot (%s): %d вкладок.", reason, len(pages))
+    for page_index, page in enumerate(pages, start=1):
+        logger.info("DOM page %d URL=%s", page_index, _safe_url(getattr(page, "url", "")))
+        try:
+            scopes = [("page", page)] + [
+                ("frame:" + _safe_url(frame.url), frame)
+                for frame in page.frames if frame is not page.main_frame
+            ]
+        except Exception:
+            scopes = [("page", page)]
+        for scope_name, scope in scopes:
+            for selector in ZOOM_MESSAGE_SELECTORS:
+                try:
+                    elements = scope.locator(selector)
+                    for index in range(min(elements.count(), 4)):
+                        item = elements.nth(index)
+                        if item.is_visible():
+                            logger.info(
+                                "DOM notification page=%d scope=%s selector=%s details=%s",
+                                page_index, scope_name, selector, _locator_details(item),
+                            )
+                except Exception:
+                    continue
+
+
+def _capture_diagnostics(context: Any, reason: str) -> None:
+    try:
+        DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)
+        pages = list(context.pages)
+    except Exception as exc:
+        logger.warning("Не удалось подготовить диагностику Chromium (%s).", type(exc).__name__)
+        return
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for index, page in enumerate(pages, start=1):
+        try:
+            path = DIAGNOSTICS_DIR / f"zoom-{stamp}-page-{index}.png"
+            page.screenshot(
+                path=str(path), full_page=True, animations="disabled", timeout=12000,
+                mask=[page.locator("input"), page.locator("textarea")],
+            )
+            logger.error("Диагностический скриншот (%s): %s", reason, path)
+        except Exception as exc:
+            logger.warning("Не удалось сохранить скриншот вкладки %d (%s).", index, type(exc).__name__)
+
+
+def _diagnose_browser_failure(context: Any, stage: str, exc_type: Any) -> None:
+    try:
+        _log_dom_snapshot(context, "failure at " + stage)
+        _capture_diagnostics(context, "failure at " + stage)
+    except Exception as exc:
+        logger.warning("Не удалось собрать диагностику браузера (%s).", type(exc).__name__)
+
+
+def _attach_browser_diagnostics(context: Any) -> None:
+    attached: set[int] = set()
+
+    def attach_page(page: Any) -> None:
+        if id(page) in attached:
+            return
+        attached.add(id(page))
+        logger.info("Chromium: открыта вкладка URL=%s", _safe_url(getattr(page, "url", "")))
+
+        def on_navigate(frame: Any) -> None:
+            if getattr(frame, "parent_frame", None) is None:
+                logger.info("Chromium navigation URL=%s", _safe_url(getattr(frame, "url", "")))
+
+        def on_console(message: Any) -> None:
+            level = getattr(message, "type", "log")
+            text = _redact_text(getattr(message, "text", ""), 220)
+            if level == "error":
+                logger.warning("Chromium console error: %s", text)
+            else:
+                logger.debug("Chromium console %s: %s", level, text)
+
+        def on_request_failed(request: Any) -> None:
+            failure = getattr(request, "failure", None)
+            logger.warning(
+                "Chromium network failure method=%s URL=%s error=%s",
+                getattr(request, "method", "?"), _safe_url(getattr(request, "url", "")),
+                _redact_text(failure or "unknown", 120),
+            )
+
+        def on_response(response: Any) -> None:
+            try:
+                status = int(response.status)
+                if status >= 400:
+                    logger.warning("Chromium HTTP response=%d URL=%s", status, _safe_url(response.url))
+            except Exception:
+                pass
+
+        def on_dialog(dialog: Any) -> None:
+            try:
+                logger.warning(
+                    "Chromium JavaScript dialog type=%s text=%s; закрываю безопасным отказом.",
+                    dialog.type, _redact_text(dialog.message, 180),
+                )
+                dialog.dismiss()
+            except Exception as exc:
+                logger.warning("Не удалось закрыть JavaScript dialog (%s).", type(exc).__name__)
+
+        page.on("framenavigated", on_navigate)
+        page.on("console", on_console)
+        page.on("pageerror", lambda error: logger.warning(
+            "Chromium page error: %s", _redact_text(error, 220)
+        ))
+        page.on("requestfailed", on_request_failed)
+        page.on("response", on_response)
+        page.on("dialog", on_dialog)
+        page.on("popup", attach_page)
+        page.on("frameattached", lambda frame: logger.debug(
+            "Chromium frame attached name=%s URL=%s",
+            _redact_text(getattr(frame, "name", ""), 80), _safe_url(getattr(frame, "url", "")),
+        ))
+
+    context.on("page", attach_page)
+    for existing_page in list(context.pages):
+        attach_page(existing_page)
+
+
+def _context_visible(context: Any, selectors: list[str]) -> tuple[Any, Any] | None:
+    try:
+        pages = list(context.pages)
+    except Exception:
+        pages = []
+    for page in reversed(pages):
+        found = _find_first_visible(page, selectors)
+        if found:
+            return page, found[0]
+    return None
+
+
+def _classify_zoom_state(context: Any) -> tuple[str, Any | None, Any | None]:
+    checks = [
+        ("invalid_passcode", ZOOM_INVALID_PASSCODE_SELECTORS),
+        ("captcha", ZOOM_CAPTCHA_SELECTORS),
+        ("authentication_required", ZOOM_AUTH_SELECTORS),
+        ("registration_required", ZOOM_REGISTRATION_SELECTORS),
+        ("passcode", ZOOM_PASSCODE_SELECTORS),
+        ("media_prompt", ZOOM_NO_MEDIA_SELECTORS),
+        ("waiting_room", ZOOM_WAITING_ROOM_SELECTORS),
+        ("joined", ZOOM_JOINED_SELECTORS),
+    ]
+    for state, selectors in checks:
+        found = _context_visible(context, selectors)
+        if found:
+            return state, found[0], found[1]
+    return "unknown", None, None
 
 
 def _wait_for_visible(context: Any, selectors: list[str], timeout_ms: int = 15000) -> tuple[Any | None, Any | None]:
