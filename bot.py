@@ -236,31 +236,59 @@ ZOOM_PASSCODE_SELECTORS = [
     "input[name='inputpasscode']",
     "input[type='password']",
     "input[placeholder*='passcode' i]",
+    "input[placeholder*='password' i]",
+    "input[aria-label*='passcode' i]",
+    "input[name*='password' i]",
 ]
 ZOOM_JOIN_BUTTON_SELECTORS = [
-    # The web client wraps the label in a <span>, so button:text-is('Join') does not match it.
     "button.preview-join-button",
     "button[aria-label='Join']",
     "button:has-text('Join Meeting')",
     "button:text-is('Join')",
+    "button[type='submit']",
     "input[type='submit']",
 ]
-ZOOM_NO_MEDIA_SELECTORS = ["text=Continue without microphone and camera"]
-ZOOM_STATE_SELECTORS = [
+ZOOM_NO_MEDIA_SELECTORS = [
+    "text=/Continue without microphone and camera|Continue without audio|Continue without video/i",
+]
+ZOOM_WAITING_ROOM_SELECTORS = [
+    "text=/Waiting Room|Waiting for the host|Please wait for the host|host will let you in|host has been notified|waiting for host to start/i",
+]
+ZOOM_JOINED_SELECTORS = [
     "button[aria-label*='Leave' i]",
     "button:has-text('Leave')",
-    "text=/Waiting for the host|Please wait for the host|Waiting Room|host will let you in/i",
+    "button[aria-label*='mute' i]",
+    "button[aria-label*='unmute' i]",
 ]
-# Fixed labels only: page text itself is never logged.
+ZOOM_INVALID_PASSCODE_SELECTORS = [
+    "text=/Incorrect passcode|Invalid passcode|Wrong passcode|passcode is incorrect|incorrect meeting password/i",
+]
+ZOOM_CAPTCHA_SELECTORS = [
+    "iframe[src*='/bframe']",
+    "iframe[title*='captcha' i]",
+    "text=/Verify you are (a )?human|Complete the security check|Security verification/i",
+]
+ZOOM_AUTH_SELECTORS = [
+    "text=/Sign in to join|Sign in to continue|Only authenticated users|authorized attendees/i",
+]
+ZOOM_REGISTRATION_SELECTORS = [
+    "text=/(meeting|webinar) registration required|Register to join/i",
+]
 ZOOM_PAGE_PROBLEMS = [
     ("ссылка или идентификатор встречи недействительны", ["text=/meeting link is invalid|invalid meeting id|meeting ID is not valid/i"]),
-    ("требуется вход в учётную запись Zoom", ["text=/sign in to join|authorized attendees/i"]),
-    ("требуется регистрация", ["text=/(meeting|webinar) registration/i"]),
-    ("есть проверка CAPTCHA", ["iframe[src*='/bframe']", "text=/verify you are (a )?human/i"]),
+    ("требуется вход в учётную запись Zoom", ZOOM_AUTH_SELECTORS),
+    ("требуется регистрация", ZOOM_REGISTRATION_SELECTORS),
+    ("есть проверка CAPTCHA", ZOOM_CAPTCHA_SELECTORS),
     ("показаны условия использования, требующие согласия", ["button:has-text('I Agree')"]),
     ("браузер не поддерживается", ["text=/browser is not supported|unsupported browser/i"]),
-    ("неверный код доступа", ["text=/(wrong|incorrect) (meeting )?passcode|passcode (is )?(wrong|incorrect)/i"]),
+    ("неверный код доступа", ZOOM_INVALID_PASSCODE_SELECTORS),
 ]
+ZOOM_MESSAGE_SELECTORS = [
+    "[role='alert']", "[aria-live='assertive']", "[aria-live='polite']",
+    ".zm-modal", ".zm-modal__content", ".error-message", ".alert",
+    ".meeting-info-container", ".waiting-room-content",
+]
+DIAGNOSTICS_DIR = Path(__file__).resolve().parent / "diagnostics" / "screenshots"
 
 
 def _web_client_url(url: str) -> str | None:
@@ -275,23 +303,245 @@ def _web_client_url(url: str) -> str | None:
     return urlunsplit(("https", "app.zoom.us", f"/wc/{match.group(1)}/join", parsed.query, ""))
 
 
-def _first_visible(page: Any, selectors: list[str]) -> Any | None:
-    scopes = [page]
+def _safe_url(value: str) -> str:
+    """Return a log-safe URL without query strings, fragments or meeting IDs."""
+    try:
+        parsed = urlsplit(str(value))
+        host = (parsed.hostname or "").lower()
+        if not parsed.scheme or not host:
+            return "<unavailable-url>"
+        path = re.sub(r"\d{8,}", "<id>", parsed.path)
+        path = re.sub(r"(?i)(/wc/)[^/]+(/join)", r"\1<meeting-id>\2", path)
+        return f"{parsed.scheme}://{host}{path}"
+    except Exception:
+        return "<unavailable-url>"
+
+
+def _redact_text(value: object, limit: int = 260) -> str:
+    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+    text = re.sub(r"https?://[^\s<>\"']+", lambda match: _safe_url(match.group(0)), text)
+    text = re.sub(r"(?i)\b(passcode|password|pwd)(\s*[:=]\s*)\S+", r"\1\2<redacted>", text)
+    text = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<email>", text)
+    text = re.sub(r"(?<!\w)\d(?:[\d -]{7,}\d)(?!\w)", "<id>", text)
+    return text[:limit]
+
+
+def _find_first_visible(page: Any, selectors: list[str]) -> tuple[Any, str, str] | None:
+    scopes: list[tuple[str, Any]] = [("page", page)]
     try:
         main_frame = getattr(page, "main_frame", None)
-        scopes.extend(frame for frame in page.frames if frame is not main_frame)
+        scopes.extend(
+            ("frame:" + _safe_url(getattr(frame, "url", "")), frame)
+            for frame in page.frames if frame is not main_frame
+        )
     except Exception:
         pass
-
-    for scope in scopes:
+    for scope_name, scope in scopes:
         for selector in selectors:
             try:
                 locator = scope.locator(selector).first
                 if locator.count() and locator.is_visible():
-                    return locator
+                    return locator, selector, scope_name
             except Exception:
                 continue
     return None
+
+
+def _first_visible(page: Any, selectors: list[str]) -> Any | None:
+    found = _find_first_visible(page, selectors)
+    return found[0] if found else None
+
+
+def _locator_details(locator: Any) -> str:
+    try:
+        info = locator.evaluate("""el => ({
+            tag: (el.tagName || '').toLowerCase(),
+            type: el.getAttribute('type') || '',
+            id: el.id || '',
+            name: el.getAttribute('name') || '',
+            role: el.getAttribute('role') || '',
+            aria: el.getAttribute('aria-label') || '',
+            title: el.getAttribute('title') || '',
+            text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 160)
+        })""")
+        return _redact_text(json.dumps(info, ensure_ascii=False), 360)
+    except Exception:
+        return "element details unavailable"
+
+
+def _log_dom_snapshot(context: Any, reason: str) -> None:
+    try:
+        pages = list(context.pages)
+    except Exception:
+        pages = []
+    logger.info("DOM snapshot (%s): %d вкладок.", reason, len(pages))
+    for page_index, page in enumerate(pages, start=1):
+        logger.info("DOM page %d URL=%s", page_index, _safe_url(getattr(page, "url", "")))
+        try:
+            scopes = [("page", page)] + [
+                ("frame:" + _safe_url(getattr(frame, "url", "")), frame)
+                for frame in page.frames if frame is not page.main_frame
+            ]
+        except Exception:
+            scopes = [("page", page)]
+        for scope_name, scope in scopes:
+            diagnostic_selectors = list(dict.fromkeys(
+                ZOOM_MESSAGE_SELECTORS
+                + ZOOM_WAITING_ROOM_SELECTORS
+                + ZOOM_INVALID_PASSCODE_SELECTORS
+                + ZOOM_CAPTCHA_SELECTORS
+                + ZOOM_AUTH_SELECTORS
+                + ZOOM_REGISTRATION_SELECTORS
+            ))
+            for selector in diagnostic_selectors:
+                try:
+                    elements = scope.locator(selector)
+                    for index in range(min(elements.count(), 4)):
+                        item = elements.nth(index)
+                        if item.is_visible():
+                            logger.info(
+                                "DOM notification page=%d scope=%s selector=%s details=%s",
+                                page_index, scope_name, selector, _locator_details(item),
+                            )
+                except Exception:
+                    continue
+
+
+def _capture_diagnostics(context: Any, reason: str) -> None:
+    try:
+        DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)
+        pages = list(context.pages)
+    except Exception as exc:
+        logger.warning("Не удалось подготовить диагностику Chromium (%s).", type(exc).__name__)
+        return
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for index, page in enumerate(pages, start=1):
+        try:
+            path = DIAGNOSTICS_DIR / f"zoom-{stamp}-page-{index}.png"
+            page.screenshot(
+                path=str(path), full_page=True, animations="disabled", timeout=12000,
+                mask=[page.locator("input"), page.locator("textarea")],
+            )
+            logger.error("Диагностический скриншот (%s): %s", reason, path)
+        except Exception as exc:
+            logger.warning("Не удалось сохранить скриншот вкладки %d (%s).", index, type(exc).__name__)
+
+
+def _diagnose_browser_failure(context: Any, stage: str, exc_type: Any) -> None:
+    try:
+        _log_dom_snapshot(context, "failure at " + stage)
+        _capture_diagnostics(context, "failure at " + stage)
+    except Exception as exc:
+        logger.warning("Не удалось собрать диагностику браузера (%s).", type(exc).__name__)
+
+
+def _attach_browser_diagnostics(context: Any) -> None:
+    attached: set[int] = set()
+
+    def attach_page(page: Any) -> None:
+        if id(page) in attached:
+            return
+        attached.add(id(page))
+        logger.info("Chromium: открыта вкладка URL=%s", _safe_url(getattr(page, "url", "")))
+
+        def on_navigate(frame: Any) -> None:
+            kind = "main-frame" if getattr(frame, "parent_frame", None) is None else "child-frame"
+            logger.info(
+                "Chromium navigation frame=%s name=%s URL=%s",
+                kind, _redact_text(getattr(frame, "name", ""), 80),
+                _safe_url(getattr(frame, "url", "")),
+            )
+
+        def on_domcontentloaded() -> None:
+            logger.info("Chromium document status=domcontentloaded URL=%s", _safe_url(page.url))
+
+        def on_load() -> None:
+            logger.info("Chromium document status=load URL=%s", _safe_url(page.url))
+
+        def on_console(message: Any) -> None:
+            level = getattr(message, "type", "log")
+            text = _redact_text(getattr(message, "text", ""), 220)
+            if level == "error":
+                logger.warning("Chromium console error: %s", text)
+            else:
+                logger.debug("Chromium console %s: %s", level, text)
+
+        def on_request_failed(request: Any) -> None:
+            failure = getattr(request, "failure", None)
+            logger.warning(
+                "Chromium network failure method=%s URL=%s error=%s",
+                getattr(request, "method", "?"), _safe_url(getattr(request, "url", "")),
+                _redact_text(failure or "unknown", 120),
+            )
+
+        def on_response(response: Any) -> None:
+            try:
+                status = int(response.status)
+                if status >= 400:
+                    logger.warning("Chromium HTTP response=%d URL=%s", status, _safe_url(response.url))
+            except Exception:
+                pass
+
+        def on_dialog(dialog: Any) -> None:
+            try:
+                logger.warning(
+                    "Chromium JavaScript dialog type=%s text=%s; закрываю безопасным отказом.",
+                    dialog.type, _redact_text(dialog.message, 180),
+                )
+                dialog.dismiss()
+            except Exception as exc:
+                logger.warning("Не удалось закрыть JavaScript dialog (%s).", type(exc).__name__)
+
+        page.on("framenavigated", on_navigate)
+        page.on("domcontentloaded", on_domcontentloaded)
+        page.on("load", on_load)
+        page.on("close", lambda: logger.info("Chromium tab closed URL=%s", _safe_url(getattr(page, "url", ""))))
+        page.on("console", on_console)
+        page.on("pageerror", lambda error: logger.warning(
+            "Chromium page error: %s", _redact_text(error, 220)
+        ))
+        page.on("requestfailed", on_request_failed)
+        page.on("response", on_response)
+        page.on("dialog", on_dialog)
+        page.on("popup", attach_page)
+        page.on("frameattached", lambda frame: logger.debug(
+            "Chromium frame attached name=%s URL=%s",
+            _redact_text(getattr(frame, "name", ""), 80), _safe_url(getattr(frame, "url", "")),
+        ))
+
+    context.on("page", attach_page)
+    for existing_page in list(context.pages):
+        attach_page(existing_page)
+
+
+def _context_visible(context: Any, selectors: list[str]) -> tuple[Any, Any] | None:
+    try:
+        pages = list(context.pages)
+    except Exception:
+        pages = []
+    for page in reversed(pages):
+        found = _find_first_visible(page, selectors)
+        if found:
+            return page, found[0]
+    return None
+
+
+def _classify_zoom_state(context: Any) -> tuple[str, Any | None, Any | None]:
+    checks = [
+        ("invalid_passcode", ZOOM_INVALID_PASSCODE_SELECTORS),
+        ("captcha", ZOOM_CAPTCHA_SELECTORS),
+        ("authentication_required", ZOOM_AUTH_SELECTORS),
+        ("registration_required", ZOOM_REGISTRATION_SELECTORS),
+        ("passcode", ZOOM_PASSCODE_SELECTORS),
+        ("media_prompt", ZOOM_NO_MEDIA_SELECTORS),
+        ("waiting_room", ZOOM_WAITING_ROOM_SELECTORS),
+        ("joined", ZOOM_JOINED_SELECTORS),
+    ]
+    for state, selectors in checks:
+        found = _context_visible(context, selectors)
+        if found:
+            return state, found[0], found[1]
+    return "unknown", None, None
 
 
 def _wait_for_visible(context: Any, selectors: list[str], timeout_ms: int = 15000) -> tuple[Any | None, Any | None]:
@@ -338,24 +588,32 @@ def _dismiss_zoom_app_prompt(context: Any) -> bool:
 
 
 def _click_first(page: Any, selectors: list[str], timeout_ms: int = 4000) -> bool:
-    locator = _first_visible(page, selectors)
-    if locator is None:
+    found = _find_first_visible(page, selectors)
+    if found is None:
         return False
+    locator, selector, scope = found
+    logger.info("DOM click: selector=%s scope=%s element=%s", selector, scope, _locator_details(locator))
     try:
         locator.click(timeout=timeout_ms)
+        logger.info("DOM click completed: selector=%s", selector)
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning("DOM click failed: selector=%s error=%s", selector, type(exc).__name__)
         return False
 
 
 def _fill_first(page: Any, selectors: list[str], value: str) -> bool:
-    locator = _first_visible(page, selectors)
-    if locator is None:
+    found = _find_first_visible(page, selectors)
+    if found is None:
         return False
+    locator, selector, scope = found
+    logger.info("DOM fill: selector=%s scope=%s element=%s value=<redacted>", selector, scope, _locator_details(locator))
     try:
         locator.fill(value, timeout=5000)
+        logger.info("DOM fill completed: selector=%s", selector)
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning("DOM fill failed: selector=%s error=%s", selector, type(exc).__name__)
         return False
 
 
@@ -379,13 +637,142 @@ def _click_join(context: Any, page: Any, timeout_s: float = 15) -> bool:
 
 
 def _log_page_problems(context: Any) -> None:
-    try:
-        pages = list(context.pages)
-    except Exception:
-        return
     for label, selectors in ZOOM_PAGE_PROBLEMS:
-        if any(_first_visible(candidate, selectors) is not None for candidate in pages):
+        if _context_visible(context, selectors):
             logger.error("Обнаружено на странице Zoom: %s.", label)
+    _log_dom_snapshot(context, "page problem inspection")
+
+
+def _wait_for_join_outcome(
+    context: Any, meeting: dict[str, Any], end_timestamp: float, *, headless: bool
+) -> bool:
+    """Return True only after meeting controls appear. Waiting room is not admission."""
+    deadline = time.monotonic() + STATE_TIMEOUT_S
+    last_state = ""
+    waiting_room_seen = False
+    captcha_seen = False
+    passcode_attempts = 0
+    form_retry_at = time.monotonic() + 8
+
+    while True:
+        state, page, locator = _classify_zoom_state(context)
+        now = time.monotonic()
+        if state != last_state:
+            logger.info("Состояние Zoom изменилось: %s.", state)
+            _log_dom_snapshot(context, "state=" + state)
+            last_state = state
+
+        if state in {"invalid_passcode", "authentication_required", "registration_required"}:
+            labels = {
+                "invalid_passcode": "Zoom отклонил код доступа.",
+                "authentication_required": "Zoom требует авторизацию в учётной записи.",
+                "registration_required": "Для этой встречи требуется регистрация.",
+            }
+            logger.error(labels[state])
+            _capture_diagnostics(context, state)
+            raise RuntimeError(labels[state])
+
+        if state == "captcha":
+            if not captcha_seen:
+                captcha_seen = True
+                logger.warning("Обнаружена видимая CAPTCHA. Автоматический обход не выполняется.")
+                _capture_diagnostics(context, "captcha")
+            if headless:
+                raise RuntimeError(
+                    "Zoom запросил CAPTCHA. Для ручного прохождения требуется видимое окно Chromium."
+                )
+            if time.time() >= end_timestamp:
+                logger.error("CAPTCHA не была пройдена до окончания времени встречи.")
+                return False
+            for candidate in reversed(list(context.pages)):
+                try:
+                    candidate.wait_for_timeout(1000)
+                except Exception:
+                    time.sleep(1)
+            continue
+        captcha_seen = False
+
+        if state == "media_prompt":
+            logger.info("Zoom запросил продолжение без камеры и микрофона.")
+            _dismiss_media_prompt(context)
+            continue
+
+        if state == "passcode":
+            if not meeting.get("passcode"):
+                message = "Zoom запросил код доступа после нажатия Join, но код не задан в настройках встречи."
+                logger.error(message)
+                _capture_diagnostics(context, "passcode-required")
+                raise RuntimeError(message)
+            if passcode_attempts >= 2:
+                message = "Zoom повторно показывает поле кода доступа после отправки. Проверьте код доступа."
+                logger.error(message)
+                _capture_diagnostics(context, "passcode-repeated")
+                raise RuntimeError(message)
+            logger.info("После нажатия Join обнаружено отдельное поле кода доступа.")
+            if not _fill_first(page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]):
+                raise RuntimeError("Не удалось заполнить появившееся поле кода доступа.")
+            if not _click_join(context, page, timeout_s=10):
+                raise RuntimeError("Не удалось отправить отдельный код доступа.")
+            passcode_attempts += 1
+            logger.info("Отдельный код доступа отправлен (попытка %d).", passcode_attempts)
+            last_state = "passcode-submitted"
+            continue
+
+        if state == "waiting_room":
+            if not waiting_room_seen:
+                waiting_room_seen = True
+                logger.warning(
+                    "Zoom поместил участника в комнату ожидания. Это НЕ подтверждение входа; ожидание допуска организатором."
+                )
+                _capture_diagnostics(context, "waiting-room")
+            if time.time() >= end_timestamp:
+                logger.error(
+                    "Сессия завершилась, пока участник оставался в комнате ожидания; организатор не допустил его в конференцию."
+                )
+                return False
+            for candidate in reversed(list(context.pages)):
+                try:
+                    candidate.wait_for_timeout(1000)
+                except Exception:
+                    time.sleep(1)
+            continue
+
+        if state == "joined":
+            logger.info(
+                "Подтверждено реальное подключение: обнаружен элемент управления конференцией (Leave/аудио)."
+            )
+            return True
+
+        if now >= deadline:
+            _log_dom_snapshot(context, "join state timeout")
+            _capture_diagnostics(context, "join-state-timeout")
+            raise RuntimeError(
+                "После нажатия Join за отведённое время не подтверждено подключение, комната ожидания или ожидаемый запрос кода."
+            )
+
+        if now >= form_retry_at:
+            current_page = page
+            if current_page is None:
+                try:
+                    current_page = list(context.pages)[-1]
+                except Exception:
+                    current_page = None
+            if current_page is not None and _first_visible(current_page, ZOOM_NAME_SELECTORS):
+                logger.warning("Форма имени осталась после Join; повторно проверяю доступность кнопки.")
+                if _click_join(context, current_page, timeout_s=3):
+                    form_retry_at = now + 8
+                else:
+                    form_retry_at = now + 3600
+
+        try:
+            candidates = list(context.pages)
+        except Exception:
+            candidates = []
+        for candidate in reversed(candidates):
+            try:
+                candidate.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
 
 
 def _close_quietly(resource: Any, failure_message: str) -> None:
@@ -406,7 +793,7 @@ def _scheduled_datetime(config: dict[str, Any], meeting: dict[str, Any], now: da
     return min(candidates, key=lambda scheduled: abs(current.timestamp() - scheduled.timestamp()))
 
 
-def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = False) -> None:
+def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = False, headless: bool = True) -> bool:
     if not 0 <= meeting_index < len(config["meetings"]):
         raise ConfigError("Configuration is invalid.")
 
@@ -432,7 +819,7 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
             stage = "launching Chromium"
             logger.info("Запуск Chromium.")
             browser = playwright.chromium.launch(
-                headless=True,
+                headless=headless,
                 args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
             cleanup.callback(_close_quietly, browser, "Не удалось закрыть браузер (%s).")
@@ -441,9 +828,13 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
             stage = "creating browser context"
             context = browser.new_context(permissions=[])
             cleanup.callback(_close_quietly, context, "Не удалось закрыть контекст браузера (%s).")
-            cleanup.push(lambda exc_type, *_: _log_page_problems(context) if exc_type else None)
+            cleanup.push(
+                lambda exc_type, *_: _diagnose_browser_failure(context, stage, exc_type)
+                if exc_type else None
+            )
             page = context.new_page()
-            logger.info("Контекст браузера создан.")
+            _attach_browser_diagnostics(context)
+            logger.info("Контекст браузера создан; разрешения камеры и микрофона отключены.")
 
             stage = "opening meeting page"
             page.goto(meeting["zoom_url"], wait_until="domcontentloaded", timeout=60000)
@@ -528,58 +919,46 @@ def join_meeting(config: dict[str, Any], meeting_index: int, *, manual: bool = F
                 raise RuntimeError("Zoom display-name field could not be filled.")
             logger.info("Поле имени участника заполнено.")
 
-            passcode_filled = False
+            stage = "finding and filling passcode field"
             if meeting["passcode"]:
-                stage = "finding and filling passcode field"
-                passcode_filled = _fill_first(
-                    name_page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]
-                )
-                logger.info("Поле кода доступа заполнено." if passcode_filled else "Отдельное поле кода доступа пока не отображается.")
+                initial_passcode = _context_visible(context, ZOOM_PASSCODE_SELECTORS)
+                if initial_passcode:
+                    passcode_page, _passcode_locator = initial_passcode
+                    if not _fill_first(passcode_page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]):
+                        raise RuntimeError("Не удалось заполнить начальное поле кода доступа.")
+                    logger.info("Код доступа заполнен в форме предварительного входа.")
 
             stage = "submitting join form"
             if not _click_join(context, name_page):
                 raise RuntimeError("Zoom join button could not be clicked.")
-            logger.info("Кнопка входа нажата.")
+            logger.info("Кнопка входа нажата; ожидаю подтверждение состояния Zoom.")
 
-            passcode_pending = bool(meeting["passcode"]) and not passcode_filled
-            stage = "waiting for meeting or waiting room"
-            joined_or_waiting = False
-            join_deadline = time.monotonic() + STATE_TIMEOUT_S
-            while time.monotonic() < join_deadline:
-                state_page, _state_locator = _wait_for_visible(
-                    context,
-                    ZOOM_STATE_SELECTORS,
-                    timeout_ms=1000,
-                )
-                if state_page is not None:
-                    page = state_page
-                    joined_or_waiting = True
-                    break
-                _dismiss_media_prompt(context)
-                if not passcode_pending:
-                    continue
-                passcode_page, _passcode_locator = _wait_for_visible(
-                    context, ZOOM_PASSCODE_SELECTORS, timeout_ms=0
-                )
-                if passcode_page is None:
-                    continue
-                stage = "submitting separate passcode"
-                if not _fill_first(passcode_page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]):
-                    raise RuntimeError("Zoom passcode field could not be filled.")
-                if not _click_join(context, passcode_page):
-                    raise RuntimeError("Zoom passcode submission button could not be clicked.")
-                passcode_pending = False
-                logger.info("Отдельный код доступа отправлен.")
-                stage = "waiting for meeting or waiting room"
+            stage = "waiting for actual meeting admission"
+            joined = _wait_for_join_outcome(
+                context, meeting, end_timestamp, headless=headless
+            )
+            if not joined:
+                logger.warning("Автоматическая сессия завершилась без подтверждённого допуска в конференцию.")
+                return False
 
-            if not joined_or_waiting:
-                raise RuntimeError("Meeting join could not be confirmed.")
-
-            logger.info("Подтверждён вход во встречу или комнату ожидания.")
-            stage = "keeping meeting session open"
+            stage = "keeping confirmed meeting session open"
+            logger.info("Сессия активна; контролирую состояние конференции до окончания времени.")
             while time.time() < end_timestamp:
-                page.wait_for_timeout(5000)
+                state, _, _ = _classify_zoom_state(context)
+                if state == "waiting_room":
+                    logger.warning("Соединение вернулось в комнату ожидания; вход в конференцию больше не подтверждён.")
+                    _log_dom_snapshot(context, "returned-to-waiting-room")
+                elif state in {"invalid_passcode", "authentication_required", "registration_required"}:
+                    logger.error("Во время сессии Zoom показал блокирующее состояние: %s.", state)
+                    _log_dom_snapshot(context, "session-blocked")
+                    _capture_diagnostics(context, "session-blocked")
+                    break
+                try:
+                    page.wait_for_timeout(2000)
+                except Exception:
+                    time.sleep(2)
             logger.info("Сессия завершена по расписанию.")
+            return True
 
     except Exception as exc:
         # Log only a fixed stage label and exception class. Never print exception text,
@@ -605,7 +984,9 @@ def main(argv: list[str] | None = None) -> int:
             if not 0 <= args.meeting_index < len(config["meetings"]):
                 raise ConfigError("Meeting selection is invalid.")
             logger.info("Ручной запуск встречи №%d.", args.meeting_index + 1)
-            join_meeting(config, args.meeting_index, manual=True)
+            if not join_meeting(config, args.meeting_index, manual=True):
+                logger.error("Встреча не была подтверждена как подключённая; участник не допущен.")
+                return 3
             return 0
         if args.check:
             due = due_meeting_indices(config)
@@ -618,7 +999,9 @@ def main(argv: list[str] | None = None) -> int:
         raw_index = os.environ.get("ZOOM_MEETING_INDEX", "")
         if not raw_index.isdigit():
             raise ConfigError("Configuration is invalid.")
-        join_meeting(config, int(raw_index))
+        if not join_meeting(config, int(raw_index)):
+            logger.error("Встреча не была подтверждена как подключённая; участник не допущен.")
+            return 3
         return 0
     except ConfigError as exc:
         logger.error("Конфигурация недоступна или некорректна: %s", str(exc))

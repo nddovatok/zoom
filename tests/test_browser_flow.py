@@ -49,6 +49,7 @@ MEDIA_DIALOG = """
 """
 SHOW_LEAVE = "document.body.innerHTML = '<button aria-label=Leave>Leave</button>';"
 SHOW_WAITING_ROOM = "document.body.innerHTML = '<p>Please wait, the meeting host will let you in soon.</p>';"
+SHOW_INVALID_PASSCODE = "document.body.innerHTML = '<div role=alert>Incorrect passcode</div>';"
 ASK_PASSCODE = (
     "document.body.innerHTML = '<input id=input-for-pwd type=password>"
     "<button class=preview-join-button id=send><span>Join</span></button>';"
@@ -108,8 +109,21 @@ class BrowserFlowTests(unittest.TestCase):
     def test_closes_camera_dialog_that_covers_the_join_button(self):
         self.join(dialog=MEDIA_DIALOG)
 
-    def test_default_waiting_room_message_counts_as_joined(self):
-        self.join(on_join=SHOW_WAITING_ROOM)
+    def test_waiting_room_is_not_reported_as_actual_meeting_admission(self):
+        with self.assertLogs("zoom", level="WARNING") as logs:
+            self.join(on_join=SHOW_WAITING_ROOM)
+        output = "\n".join(logs.output)
+        self.assertIn("НЕ подтверждение входа", output)
+        self.assertIn("не допустил его в конференцию", output)
+        self.assertNotIn("Подтверждено реальное подключение", output)
+
+    def test_late_passcode_prompt_without_configured_passcode_fails_clearly(self):
+        with self.assertRaisesRegex(RuntimeError, "код не задан"):
+            self.join(on_join=ASK_PASSCODE)
+
+    def test_invalid_passcode_message_is_detected(self):
+        with self.assertRaisesRegex(RuntimeError, "отклонил код доступа"):
+            self.join(on_join=SHOW_INVALID_PASSCODE, passcode="incorrect")
 
     def test_passcode_embedded_in_link_does_not_require_a_passcode_prompt(self):
         self.join(passcode="Ab12Cd")
