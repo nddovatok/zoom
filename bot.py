@@ -236,31 +236,59 @@ ZOOM_PASSCODE_SELECTORS = [
     "input[name='inputpasscode']",
     "input[type='password']",
     "input[placeholder*='passcode' i]",
+    "input[placeholder*='password' i]",
+    "input[aria-label*='passcode' i]",
+    "input[name*='password' i]",
 ]
 ZOOM_JOIN_BUTTON_SELECTORS = [
-    # The web client wraps the label in a <span>, so button:text-is('Join') does not match it.
     "button.preview-join-button",
     "button[aria-label='Join']",
     "button:has-text('Join Meeting')",
     "button:text-is('Join')",
+    "button[type='submit']",
     "input[type='submit']",
 ]
-ZOOM_NO_MEDIA_SELECTORS = ["text=Continue without microphone and camera"]
-ZOOM_STATE_SELECTORS = [
+ZOOM_NO_MEDIA_SELECTORS = [
+    "text=/Continue without microphone and camera|Continue without audio|Continue without video/i",
+]
+ZOOM_WAITING_ROOM_SELECTORS = [
+    "text=/Waiting Room|Waiting for the host|Please wait for the host|host will let you in|host has been notified|waiting for host to start/i",
+]
+ZOOM_JOINED_SELECTORS = [
     "button[aria-label*='Leave' i]",
     "button:has-text('Leave')",
-    "text=/Waiting for the host|Please wait for the host|Waiting Room|host will let you in/i",
+    "button[aria-label*='mute' i]",
+    "button[aria-label*='unmute' i]",
 ]
-# Fixed labels only: page text itself is never logged.
+ZOOM_INVALID_PASSCODE_SELECTORS = [
+    "text=/Incorrect passcode|Invalid passcode|Wrong passcode|passcode is incorrect|incorrect meeting password/i",
+]
+ZOOM_CAPTCHA_SELECTORS = [
+    "iframe[src*='/bframe']",
+    "iframe[title*='captcha' i]",
+    "text=/Verify you are (a )?human|Complete the security check|Security verification/i",
+]
+ZOOM_AUTH_SELECTORS = [
+    "text=/Sign in to join|Sign in to continue|Only authenticated users|authorized attendees/i",
+]
+ZOOM_REGISTRATION_SELECTORS = [
+    "text=/(meeting|webinar) registration required|Register to join/i",
+]
 ZOOM_PAGE_PROBLEMS = [
     ("ссылка или идентификатор встречи недействительны", ["text=/meeting link is invalid|invalid meeting id|meeting ID is not valid/i"]),
-    ("требуется вход в учётную запись Zoom", ["text=/sign in to join|authorized attendees/i"]),
-    ("требуется регистрация", ["text=/(meeting|webinar) registration/i"]),
-    ("есть проверка CAPTCHA", ["iframe[src*='/bframe']", "text=/verify you are (a )?human/i"]),
+    ("требуется вход в учётную запись Zoom", ZOOM_AUTH_SELECTORS),
+    ("требуется регистрация", ZOOM_REGISTRATION_SELECTORS),
+    ("есть проверка CAPTCHA", ZOOM_CAPTCHA_SELECTORS),
     ("показаны условия использования, требующие согласия", ["button:has-text('I Agree')"]),
     ("браузер не поддерживается", ["text=/browser is not supported|unsupported browser/i"]),
-    ("неверный код доступа", ["text=/(wrong|incorrect) (meeting )?passcode|passcode (is )?(wrong|incorrect)/i"]),
+    ("неверный код доступа", ZOOM_INVALID_PASSCODE_SELECTORS),
 ]
+ZOOM_MESSAGE_SELECTORS = [
+    "[role='alert']", "[aria-live='assertive']", "[aria-live='polite']",
+    ".zm-modal", ".zm-modal__content", ".error-message", ".alert",
+    ".meeting-info-container", ".waiting-room-content",
+]
+DIAGNOSTICS_DIR = Path(__file__).resolve().parent / "diagnostics" / "screenshots"
 
 
 def _web_client_url(url: str) -> str | None:
