@@ -616,13 +616,142 @@ def _click_join(context: Any, page: Any, timeout_s: float = 15) -> bool:
 
 
 def _log_page_problems(context: Any) -> None:
-    try:
-        pages = list(context.pages)
-    except Exception:
-        return
     for label, selectors in ZOOM_PAGE_PROBLEMS:
-        if any(_first_visible(candidate, selectors) is not None for candidate in pages):
+        if _context_visible(context, selectors):
             logger.error("Обнаружено на странице Zoom: %s.", label)
+    _log_dom_snapshot(context, "page problem inspection")
+
+
+def _wait_for_join_outcome(
+    context: Any, meeting: dict[str, Any], end_timestamp: float, *, headless: bool
+) -> bool:
+    """Return True only after meeting controls appear. Waiting room is not admission."""
+    deadline = time.monotonic() + STATE_TIMEOUT_S
+    last_state = ""
+    waiting_room_seen = False
+    captcha_seen = False
+    passcode_attempts = 0
+    form_retry_at = time.monotonic() + 8
+
+    while True:
+        state, page, locator = _classify_zoom_state(context)
+        now = time.monotonic()
+        if state != last_state:
+            logger.info("Состояние Zoom изменилось: %s.", state)
+            _log_dom_snapshot(context, "state=" + state)
+            last_state = state
+
+        if state in {"invalid_passcode", "authentication_required", "registration_required"}:
+            labels = {
+                "invalid_passcode": "Zoom отклонил код доступа.",
+                "authentication_required": "Zoom требует авторизацию в учётной записи.",
+                "registration_required": "Для этой встречи требуется регистрация.",
+            }
+            logger.error(labels[state])
+            _capture_diagnostics(context, state)
+            raise RuntimeError(labels[state])
+
+        if state == "captcha":
+            if not captcha_seen:
+                captcha_seen = True
+                logger.warning("Обнаружена видимая CAPTCHA. Автоматический обход не выполняется.")
+                _capture_diagnostics(context, "captcha")
+            if headless:
+                raise RuntimeError(
+                    "Zoom запросил CAPTCHA. Для ручного прохождения требуется видимое окно Chromium."
+                )
+            if time.time() >= end_timestamp:
+                logger.error("CAPTCHA не была пройдена до окончания времени встречи.")
+                return False
+            for candidate in reversed(list(context.pages)):
+                try:
+                    candidate.wait_for_timeout(1000)
+                except Exception:
+                    time.sleep(1)
+            continue
+        captcha_seen = False
+
+        if state == "media_prompt":
+            logger.info("Zoom запросил продолжение без камеры и микрофона.")
+            _dismiss_media_prompt(context)
+            continue
+
+        if state == "passcode":
+            if not meeting.get("passcode"):
+                message = "Zoom запросил код доступа после нажатия Join, но код не задан в настройках встречи."
+                logger.error(message)
+                _capture_diagnostics(context, "passcode-required")
+                raise RuntimeError(message)
+            if passcode_attempts >= 2:
+                message = "Zoom повторно показывает поле кода доступа после отправки. Проверьте код доступа."
+                logger.error(message)
+                _capture_diagnostics(context, "passcode-repeated")
+                raise RuntimeError(message)
+            logger.info("После нажатия Join обнаружено отдельное поле кода доступа.")
+            if not _fill_first(page, ZOOM_PASSCODE_SELECTORS, meeting["passcode"]):
+                raise RuntimeError("Не удалось заполнить появившееся поле кода доступа.")
+            if not _click_join(context, page, timeout_s=10):
+                raise RuntimeError("Не удалось отправить отдельный код доступа.")
+            passcode_attempts += 1
+            logger.info("Отдельный код доступа отправлен (попытка %d).", passcode_attempts)
+            last_state = "passcode-submitted"
+            continue
+
+        if state == "waiting_room":
+            if not waiting_room_seen:
+                waiting_room_seen = True
+                logger.warning(
+                    "Zoom поместил участника в комнату ожидания. Это НЕ подтверждение входа; ожидание допуска организатором."
+                )
+                _capture_diagnostics(context, "waiting-room")
+            if time.time() >= end_timestamp:
+                logger.error(
+                    "Сессия завершилась, пока участник оставался в комнате ожидания; организатор не допустил его в конференцию."
+                )
+                return False
+            for candidate in reversed(list(context.pages)):
+                try:
+                    candidate.wait_for_timeout(1000)
+                except Exception:
+                    time.sleep(1)
+            continue
+
+        if state == "joined":
+            logger.info(
+                "Подтверждено реальное подключение: обнаружен элемент управления конференцией (Leave/аудио)."
+            )
+            return True
+
+        if now >= deadline:
+            _log_dom_snapshot(context, "join state timeout")
+            _capture_diagnostics(context, "join-state-timeout")
+            raise RuntimeError(
+                "После нажатия Join за отведённое время не подтверждено подключение, комната ожидания или ожидаемый запрос кода."
+            )
+
+        if now >= form_retry_at:
+            current_page = page
+            if current_page is None:
+                try:
+                    current_page = list(context.pages)[-1]
+                except Exception:
+                    current_page = None
+            if current_page is not None and _first_visible(current_page, ZOOM_NAME_SELECTORS):
+                logger.warning("Форма имени осталась после Join; повторно проверяю доступность кнопки.")
+                if _click_join(context, current_page, timeout_s=3):
+                    form_retry_at = now + 8
+                else:
+                    form_retry_at = now + 3600
+
+        try:
+            candidates = list(context.pages)
+        except Exception:
+            candidates = []
+        for candidate in reversed(candidates):
+            try:
+                candidate.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
 
 
 def _close_quietly(resource: Any, failure_message: str) -> None:
