@@ -984,7 +984,9 @@ def main(argv: list[str] | None = None) -> int:
             if not 0 <= args.meeting_index < len(config["meetings"]):
                 raise ConfigError("Meeting selection is invalid.")
             logger.info("Ручной запуск встречи №%d.", args.meeting_index + 1)
-            join_meeting(config, args.meeting_index, manual=True)
+            if not join_meeting(config, args.meeting_index, manual=True):
+                logger.error("Встреча не была подтверждена как подключённая; участник не допущен.")
+                return 3
             return 0
         if args.check:
             due = due_meeting_indices(config)
@@ -997,7 +999,9 @@ def main(argv: list[str] | None = None) -> int:
         raw_index = os.environ.get("ZOOM_MEETING_INDEX", "")
         if not raw_index.isdigit():
             raise ConfigError("Configuration is invalid.")
-        join_meeting(config, int(raw_index))
+        if not join_meeting(config, int(raw_index)):
+            logger.error("Встреча не была подтверждена как подключённая; участник не допущен.")
+            return 3
         return 0
     except ConfigError as exc:
         logger.error("Конфигурация недоступна или некорректна: %s", str(exc))
