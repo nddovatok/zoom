@@ -567,24 +567,32 @@ def _dismiss_zoom_app_prompt(context: Any) -> bool:
 
 
 def _click_first(page: Any, selectors: list[str], timeout_ms: int = 4000) -> bool:
-    locator = _first_visible(page, selectors)
-    if locator is None:
+    found = _find_first_visible(page, selectors)
+    if found is None:
         return False
+    locator, selector, scope = found
+    logger.info("DOM click: selector=%s scope=%s element=%s", selector, scope, _locator_details(locator))
     try:
         locator.click(timeout=timeout_ms)
+        logger.info("DOM click completed: selector=%s", selector)
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning("DOM click failed: selector=%s error=%s", selector, type(exc).__name__)
         return False
 
 
 def _fill_first(page: Any, selectors: list[str], value: str) -> bool:
-    locator = _first_visible(page, selectors)
-    if locator is None:
+    found = _find_first_visible(page, selectors)
+    if found is None:
         return False
+    locator, selector, scope = found
+    logger.info("DOM fill: selector=%s scope=%s element=%s value=<redacted>", selector, scope, _locator_details(locator))
     try:
         locator.fill(value, timeout=5000)
+        logger.info("DOM fill completed: selector=%s", selector)
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning("DOM fill failed: selector=%s error=%s", selector, type(exc).__name__)
         return False
 
 
