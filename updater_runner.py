@@ -54,6 +54,8 @@ def main() -> int:
     try:
         wait_for_parent(parent_pid)
         install(stage, root)
+        # Remove bytecode generated from the previous source files before relaunch.
+        shutil.rmtree(root / "__pycache__", ignore_errors=True)
         app = root / "desktop_app.py"
         if not app.is_file():
             raise FileNotFoundError("desktop_app.py missing after update")
