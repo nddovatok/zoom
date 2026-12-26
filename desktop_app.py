@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from app_logging import LOG_FILE, configure_logging
 from bot import ConfigError, join_meeting, validate_config
 from invitation import InvitationError, parse_invitation
+from self_update import check_latest_version, launch_updater, read_local_version, stage_update
 
 ROOT = Path(__file__).resolve().parent
 logger = configure_logging()
@@ -31,7 +32,7 @@ MAX_REQUEST_BYTES = 60_000
 MAX_SECRET_BYTES = 48_000
 DEVICE_URL = "https://github.com/login/device"
 DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b")
-APP_BUILD = "2026.12.25.2"
+APP_BUILD = read_local_version(ROOT)
 DEFAULT_REPOSITORY = "nddovatok/zoom"
 LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (\w+) *\| (.*)$")
 
@@ -46,6 +47,9 @@ JOB_LOCK = threading.RLock()
 JOB_ACTIVE = False
 RUNTIME_LOCK = threading.RLock()
 RUNTIME_STATE: dict[str, str] = {"status": "checking", "message": "Подготовка компонентов приложения…"}
+
+UPDATE_LOCK = threading.RLock()
+UPDATE_STATE: dict[str, str] = {"status": "checking", "message": "Проверка обновлений…", "current_version": APP_BUILD, "latest_version": APP_BUILD}
 
 JOB_STATE: dict[str, object] = {
     "status": "idle", "phase": "Ожидание", "message": "Заполните параметры конференции.",
@@ -77,7 +81,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 .toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.toolbar input[type=search]{flex:1;min-width:170px}footer{color:var(--muted);font-size:12px;padding:8px 2px}
 @media(max-width:700px){main{padding:20px 12px}.panel{padding:14px}.grid{grid-template-columns:1fr}.field.full{grid-column:auto}.entry{grid-template-columns:1fr;gap:2px}.logs{max-height:45vh}}
 </style></head><body><main>
-<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p><p class="muted" style="font-size:12px;margin:0">Сборка: __APP_BUILD__</p></div><div class="auth-row"><span class="pill" id="appStatus">Подготовка среды…</span><button class="subtle hidden" id="retryRuntime" type="button">Повторить подготовку</button></div></header>
+<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p><p class="muted" style="font-size:12px;margin:0">Сборка: __APP_BUILD__</p><p class="muted" id="updateStatus" style="font-size:12px;margin:0">Проверка обновлений…</p></div><div class="auth-row"><span class="pill" id="appStatus">Подготовка среды…</span><button class="subtle hidden" id="retryRuntime" type="button">Повторить подготовку</button></div></header>
 
 <section class="panel">
 <div class="panel-head"><div><h2>1. Параметры конференции</h2><p class="muted">Поля соответствуют текущей конфигурации скрипта.</p></div><button class="subtle" id="addMeeting" type="button">＋ Добавить встречу</button></div>
@@ -114,7 +118,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 
 <script>
 const token="__TOKEN__", defaultRepository="__DEFAULT_REPOSITORY__", $=id=>document.getElementById(id);
-let lastJobUpdate=0,allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
+let lastJobUpdate=0,allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false,updateProbeFailures=0;
 try{$("repository").value=localStorage.getItem("zoomAttendance.repository")||defaultRepository;}catch(_){$("repository").value=defaultRepository;}
 $("repository").addEventListener("change",()=>{try{localStorage.setItem("zoomAttendance.repository",$("repository").value.trim());}catch(_){}});
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
@@ -205,8 +209,9 @@ $("clearView").onclick=async()=>{hiddenBefore=Date.now();allEntries=[];renderLog
 function filteredEntries(){const q=$("search").value.toLowerCase(),lv=$("level").value;return allEntries.filter(e=>(lv==="ALL"||e.level===lv)&&(!q||e.raw.toLowerCase().includes(q)));}
 function renderLogs(){const rows=filteredEntries();$("logCount").textContent=rows.length+" из "+allEntries.length+" записей";$("logs").innerHTML=rows.length?rows.map(e=>'<div class="entry"><span class="time">'+esc(e.time)+'</span><span class="level '+esc(e.level)+'">'+esc(e.level)+'</span><span>'+esc(e.message)+'</span></div>').join(""):'<div class="empty">Нет записей, соответствующих фильтру.</div>';}
 async function refreshLogs(){try{const d=await api("/api/logs");allEntries=d.entries.filter(e=>!hiddenBefore||new Date(e.time.replace(" ","T")).getTime()>hiddenBefore);renderLogs();}catch(e){$("logs").innerHTML='<div class="empty">Ошибка загрузки журнала: '+esc(e.message)+'</div>';}}
+async function refreshUpdate(){try{const d=await api("/api/update");updateProbeFailures=0;$("updateStatus").textContent=d.message||"Проверка обновлений завершена.";}catch(e){updateProbeFailures++;if(updateProbeFailures>=3)setTimeout(()=>location.reload(),1200);}}
 async function copyLogs(rows){try{const value=rows.map(e=>e.raw).join("\n");if(!value)throw Error("Нет записей для копирования");await navigator.clipboard.writeText(value);note("logNotice","Скопировано строк: "+rows.length);}catch(e){note("logNotice","Не удалось скопировать журнал: "+e.message,true);}}
-addMeeting();refreshAuth();refreshJob();refreshLogs();setInterval(refreshLogs,4000);setInterval(refreshJob,1500);setInterval(refreshAuth,10000);
+addMeeting();refreshAuth();refreshJob();refreshLogs();refreshUpdate();setInterval(refreshLogs,4000);setInterval(refreshJob,1500);setInterval(refreshAuth,10000);setInterval(refreshUpdate,10000);
 </script></body></html>"""
 
 
@@ -480,8 +485,11 @@ class _UiProgressHandler(logging.Handler):
             ("Контекст браузера создан", "Подготовка страницы встречи", 58),
             ("Страница встречи загружена", "Страница конференции открыта", 63),
             ("Форма имени участника", "Подготовка данных участника", 68),
-            ("Кнопка входа нажата", "Ожидание входа в конференцию", 75),
-            ("Подтверждён вход во встречу", "Вход подтверждён; сессия выполняется", 85),
+            ("Кнопка входа нажата", "Проверка результата входа в Zoom", 75),
+            ("Состояние Zoom изменилось", "Обработка состояния Zoom", 78),
+            ("комнату ожидания", "Ожидание допуска организатора", 80),
+            ("CAPTCHA", "Ожидание ручной проверки CAPTCHA", 82),
+            ("Подтверждено реальное подключение", "Подключение подтверждено", 88),
             ("Сессия завершена", "Сессия завершена", 100),
         ]
         for marker, phase, progress in phases:
@@ -542,9 +550,15 @@ def _job_worker(config: dict[str, object], launch_index: int, repository_hint: s
                  message="Расписание сохранено. Запускается браузер и выполняется вход в выбранную встречу…",
                  progress=42)
         logger.info("Начат немедленный запуск встречи №%d из локального интерфейса.", launch_index + 1)
-        join_meeting(config, launch_index, manual=True)
+        connected = join_meeting(config, launch_index, manual=True, headless=False)
+        if not connected:
+            _set_job(status="failed", phase="Не допущен в конференцию",
+                     message="Zoom не подтвердил вход в конференцию. Проверьте журнал: участник мог остаться в комнате ожидания или получить запрос проверки.",
+                     progress=100)
+            logger.error("Встреча №%d завершилась без подтверждённого подключения.", launch_index + 1)
+            return
         _set_job(status="completed", phase="Сессия завершена",
-                 message="Скрипт завершил сессию по заданной продолжительности.", progress=100)
+                 message="Подключение к конференции подтверждено; сессия завершилась по продолжительности.", progress=100)
         logger.info("Немедленная сессия встречи №%d завершена.", launch_index + 1)
     except (ConfigError, ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         message = str(exc)
@@ -718,6 +732,9 @@ class Handler(BaseHTTPRequestHandler):
                 state = dict(JOB_STATE)
                 state["active"] = JOB_ACTIVE
             self._json(state)
+        elif path == "/api/update":
+            with UPDATE_LOCK:
+                self._json(dict(UPDATE_STATE))
         else:
             self._json({"error": "Not found"}, 404)
 
