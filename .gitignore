@@ -10,3 +10,6 @@ playwright/.auth/
 test-results/
 
 logs/
+
+diagnostics/
+update-staging/

@@ -109,6 +109,35 @@ class DesktopSubmissionTests(unittest.TestCase):
         self.assertIn("в интерфейсе", message)
         self.assertIn("владелец/название", message)
 
+    def test_local_only_worker_skips_github_and_uses_persistent_visible_profile(self):
+        with mock.patch.dict(desktop_app.RUNTIME_STATE, {"status": "ready"}), \
+             mock.patch.object(desktop_app, "_safe_auth_env", return_value={}), \
+             mock.patch.object(desktop_app, "join_meeting", return_value=True) as join, \
+             mock.patch.object(desktop_app, "_cleanup_temporary_auth") as cleanup, \
+             mock.patch.object(desktop_app.subprocess, "run") as process_run:
+            desktop_app._job_worker(self.config, 0, local_only=True)
+        join.assert_called_once_with(
+            self.config, 0, manual=True, headless=False,
+            profile_dir=desktop_app.default_profile_dir(),
+        )
+        process_run.assert_not_called()
+        cleanup.assert_not_called()
+
+    def test_local_only_failure_does_not_clear_github_temporary_auth(self):
+        failure = desktop_app.ZoomJoinError("sign_in_required", "Zoom requires sign in.")
+        with mock.patch.dict(desktop_app.RUNTIME_STATE, {"status": "ready"}), \
+             mock.patch.object(desktop_app, "_safe_auth_env", return_value={}), \
+             mock.patch.object(desktop_app, "join_meeting", side_effect=failure), \
+             mock.patch.object(desktop_app, "_cleanup_temporary_auth") as cleanup:
+            desktop_app._job_worker(self.config, 0, local_only=True)
+        cleanup.assert_not_called()
+
+    def test_zoom_sign_in_worker_uses_the_same_persistent_profile(self):
+        with mock.patch.dict(desktop_app.RUNTIME_STATE, {"status": "ready"}), \
+             mock.patch.object(desktop_app, "sign_in") as sign_in:
+            desktop_app._sign_in_worker()
+        sign_in.assert_called_once_with(desktop_app.default_profile_dir())
+
 
 class LocalDashboardTests(unittest.TestCase):
     @classmethod
@@ -130,7 +159,10 @@ class LocalDashboardTests(unittest.TestCase):
             body = response.read().decode("utf-8")
         self.assertIn("Параметры конференции", body)
         self.assertIn("Приглашение Zoom — вставьте текст целиком", body)
-        self.assertIn("Сборка: 2026.12.25.2", body)
+        self.assertIn("Сборка: " + desktop_app.APP_BUILD, body)
+        self.assertIn('id="updateStatus"', body)
+        self.assertIn('id="localButton"', body)
+        self.assertIn('id="zoomLoginButton"', body)
         self.assertIn("nddovatok/zoom", body)
         self.assertIn('id="repository"', body)
         self.assertIn("владелец/название", body)
@@ -148,6 +180,47 @@ class LocalDashboardTests(unittest.TestCase):
         self.assertIn("status", data)
         self.assertIn("active", data)
 
+    def test_update_status_api_returns_current_version(self):
+        request = Request(self.base_url + "/api/update", headers={"X-Local-Token": desktop_app.TOKEN})
+        with urlopen(request, timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        self.assertIn("status", data)
+        self.assertEqual(data["current_version"], desktop_app.APP_BUILD)
+
+
+    def test_local_only_submit_does_not_require_github_authentication(self):
+        submission = DesktopSubmissionTests()
+        submission.setUp()
+        payload = {"config": submission.config, "launch_index": 0, "repository": "", "local_only": True}
+        request = Request(
+            self.base_url + "/api/submit",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"X-Local-Token": desktop_app.TOKEN, "Content-Type": "application/json"},
+        )
+        with mock.patch.object(desktop_app, "JOB_ACTIVE", False), \
+             mock.patch.object(desktop_app, "auth_status") as auth_status, \
+             mock.patch.object(desktop_app, "_start_background") as start_background:
+            with urlopen(request, timeout=3) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(response.status, 202)
+        self.assertIn("Подключение началось", data["message"])
+        auth_status.assert_not_called()
+        start_background.assert_called_once_with(desktop_app._job_worker, submission.config, 0, "", True)
+
+    def test_zoom_login_endpoint_starts_a_worker_only_when_runtime_is_ready(self):
+        request = Request(
+            self.base_url + "/api/zoom-login",
+            data=b"{}",
+            headers={"X-Local-Token": desktop_app.TOKEN, "Content-Type": "application/json"},
+        )
+        with mock.patch.object(desktop_app, "JOB_ACTIVE", False), \
+             mock.patch.dict(desktop_app.RUNTIME_STATE, {"status": "ready"}), \
+             mock.patch.object(desktop_app, "_start_background") as start_background:
+            with urlopen(request, timeout=3) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(response.status, 202)
+        self.assertIn("Пароль вводится только на странице Zoom", data["message"])
+        start_background.assert_called_once_with(desktop_app._sign_in_worker)
 
     def _post_invitation(self, text):
         return Request(
