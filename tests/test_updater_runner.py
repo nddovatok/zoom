@@ -132,6 +132,46 @@ class TransactionalInstallTests(unittest.TestCase):
             self.assertTrue((backup / "bot.py").is_file())
             self.assertIn(str(backup), (root / "logs" / "update-error.log").read_text(encoding="utf-8"))
             restart.assert_not_called()
+    def test_old_version_restart_failure_is_logged_after_successful_rollback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root, stage = base / "app", base / "stage"
+            root.mkdir()
+            stage.mkdir()
+            (root / "desktop_app.py").write_text("old app\n", encoding="utf-8")
+            (root / "bot.py").write_text("old bot\n", encoding="utf-8")
+            (stage / "desktop_app.py").write_text("new app\n", encoding="utf-8")
+            (stage / "bot.py").write_text("new bot\n", encoding="utf-8")
+            args = ["updater_runner.py", str(root), str(stage), "1234", "python", str(stage / "marker")]
+            with mock.patch.object(updater_runner.sys, "argv", args), \
+                 mock.patch.object(updater_runner, "wait_for_parent"), \
+                 mock.patch.object(updater_runner, "_launch_and_check", side_effect=RuntimeError("health failed")), \
+                 mock.patch.object(updater_runner.subprocess, "Popen", side_effect=OSError("spawn failed")):
+                self.assertEqual(updater_runner.main(), 1)
+            self.assertEqual((root / "desktop_app.py").read_text(encoding="utf-8"), "old app\n")
+            self.assertEqual((root / "bot.py").read_text(encoding="utf-8"), "old bot\n")
+            report = (root / "logs" / "update-error.log").read_text(encoding="utf-8")
+            self.assertIn("Previous version could not be restarted (OSError)", report)
+
+    def test_rollback_area_creation_failure_restarts_untouched_old_application(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root, stage = base / "app", base / "stage"
+            root.mkdir()
+            stage.mkdir()
+            app = root / "desktop_app.py"
+            app.write_text("old app\n", encoding="utf-8")
+            args = ["updater_runner.py", str(root), str(stage), "1234", "python", str(stage / "marker")]
+            with mock.patch.object(updater_runner.sys, "argv", args), \
+                 mock.patch.object(updater_runner, "wait_for_parent"), \
+                 mock.patch.object(updater_runner.tempfile, "mkdtemp", side_effect=OSError("disk full")), \
+                 mock.patch.object(updater_runner.subprocess, "Popen") as restart:
+                self.assertEqual(updater_runner.main(), 1)
+            self.assertEqual(app.read_text(encoding="utf-8"), "old app\n")
+            self.assertIn("previous application version was restored",
+                          (root / "logs" / "update-error.log").read_text(encoding="utf-8"))
+            restart.assert_called_once()
+
     def test_startup_failure_terminates_new_process(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

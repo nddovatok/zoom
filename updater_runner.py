@@ -163,7 +163,7 @@ def main() -> int:
     parent_pid = int(sys.argv[3])
     python_executable = sys.argv[4]
     marker = Path(sys.argv[5]).resolve()
-    backup = Path(tempfile.mkdtemp(prefix="zoom-attendance-rollback-"))
+    backup: Path | None = None
     journal: list[tuple[Path, bool]] = []
     updated_process: subprocess.Popen[bytes] | None = None
     parent_stopped = False
@@ -171,6 +171,7 @@ def main() -> int:
     try:
         wait_for_parent(parent_pid)
         parent_stopped = True
+        backup = Path(tempfile.mkdtemp(prefix="zoom-attendance-rollback-"))
         install(stage, root, backup, journal)
         shutil.rmtree(root / "__pycache__", ignore_errors=True)
         marker.unlink(missing_ok=True)
@@ -183,14 +184,15 @@ def main() -> int:
     except Exception as exc:
         _terminate_quietly(updated_process)
         rollback_error = ""
-        try:
-            rollback(root, backup, journal)
-        except Exception as rollback_exc:
-            rollback_complete = False
-            rollback_error = (
-                f"; rollback incomplete ({type(rollback_exc).__name__}); "
-                f"recovery backup retained at {backup}"
-            )
+        if backup is not None:
+            try:
+                rollback(root, backup, journal)
+            except Exception as rollback_exc:
+                rollback_complete = False
+                rollback_error = (
+                    f"; rollback incomplete ({type(rollback_exc).__name__}); "
+                    f"recovery backup retained at {backup}"
+                )
         shutil.rmtree(root / "__pycache__", ignore_errors=True)
         restored = "the previous application version was restored" if rollback_complete else "the previous version could not be fully restored"
         message = f"Automatic update failed ({type(exc).__name__}); {restored}{rollback_error}."
@@ -220,7 +222,7 @@ def main() -> int:
     
         return 1
     finally:
-        if rollback_complete:
+        if backup is not None and rollback_complete:
             shutil.rmtree(backup, ignore_errors=True)
         # Incomplete rollback data is deliberately retained for manual recovery.
         # The updater script is running from this directory; Windows may refuse
