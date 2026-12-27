@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import json
 import logging
@@ -17,10 +18,12 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+from typing import Any
 
 from app_logging import LOG_FILE, configure_logging
-from bot import ConfigError, join_meeting, validate_config
+from bot import ConfigError, ZoomJoinError, default_profile_dir, join_meeting, sign_in, validate_config
 from invitation import InvitationError, parse_invitation
+from self_update import check_latest_version, launch_updater, read_local_version, stage_update
 
 ROOT = Path(__file__).resolve().parent
 logger = configure_logging()
@@ -31,7 +34,7 @@ MAX_REQUEST_BYTES = 60_000
 MAX_SECRET_BYTES = 48_000
 DEVICE_URL = "https://github.com/login/device"
 DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b")
-APP_BUILD = "2026.12.25.2"
+APP_BUILD = read_local_version(ROOT)
 DEFAULT_REPOSITORY = "nddovatok/zoom"
 LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (\w+) *\| (.*)$")
 
@@ -46,6 +49,9 @@ JOB_LOCK = threading.RLock()
 JOB_ACTIVE = False
 RUNTIME_LOCK = threading.RLock()
 RUNTIME_STATE: dict[str, str] = {"status": "checking", "message": "Подготовка компонентов приложения…"}
+
+UPDATE_LOCK = threading.RLock()
+UPDATE_STATE: dict[str, str] = {"status": "checking", "message": "Проверка обновлений…", "current_version": APP_BUILD, "latest_version": APP_BUILD}
 
 JOB_STATE: dict[str, object] = {
     "status": "idle", "phase": "Ожидание", "message": "Заполните параметры конференции.",
@@ -77,7 +83,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 .toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.toolbar input[type=search]{flex:1;min-width:170px}footer{color:var(--muted);font-size:12px;padding:8px 2px}
 @media(max-width:700px){main{padding:20px 12px}.panel{padding:14px}.grid{grid-template-columns:1fr}.field.full{grid-column:auto}.entry{grid-template-columns:1fr;gap:2px}.logs{max-height:45vh}}
 </style></head><body><main>
-<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p><p class="muted" style="font-size:12px;margin:0">Сборка: __APP_BUILD__</p></div><div class="auth-row"><span class="pill" id="appStatus">Подготовка среды…</span><button class="subtle hidden" id="retryRuntime" type="button">Повторить подготовку</button></div></header>
+<header><div><h1>Zoom Attendance</h1><p class="muted">Параметры встречи, подключение и расписание — в одном окне.</p><p class="muted" style="font-size:12px;margin:0">Сборка: __APP_BUILD__</p><p class="muted" id="updateStatus" style="font-size:12px;margin:0">Проверка обновлений…</p></div><div class="auth-row"><span class="pill" id="appStatus">Подготовка среды…</span><button class="subtle hidden" id="retryRuntime" type="button">Повторить подготовку</button></div></header>
 
 <section class="panel">
 <div class="panel-head"><div><h2>1. Параметры конференции</h2><p class="muted">Поля соответствуют текущей конфигурации скрипта.</p></div><button class="subtle" id="addMeeting" type="button">＋ Добавить встречу</button></div>
@@ -101,7 +107,7 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 <section class="panel">
 <h2>3. Сохранение и запуск</h2><p class="muted">После сохранения расписания выбранная встреча начнёт подключаться немедленно. Время начала, выбранное выше, сохранится для будущих запусков через GitHub Actions.</p>
 <div class="status-line"><strong id="jobTitle">Ожидание параметров</strong><span class="muted" id="jobPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div>
-<p class="muted" id="jobMessage">Заполните форму и авторизуйте GitHub CLI.</p><button class="primary" id="submitButton" type="button" disabled>Сохранить расписание и подключиться сейчас</button><div id="submitNotice" class="notice" role="status"></div>
+<p class="muted" id="jobMessage">Заполните форму. Для расписания авторизуйте GitHub CLI; для разового подключения GitHub не требуется.</p><div class="toolbar"><button class="primary" id="submitButton" type="button" disabled>Сохранить расписание и подключиться сейчас</button><button id="localButton" type="button" disabled>Подключиться без GitHub</button><button id="zoomLoginButton" type="button" disabled>Войти в аккаунт Zoom</button></div><p class="help">Подключение открывает видимое окно браузера с сохранённым профилем. Пароль вводится только на странице Zoom.</p><div id="submitNotice" class="notice" role="status"></div>
 </section>
 
 <section class="panel">
@@ -114,9 +120,10 @@ a{color:#a8c0ff}.progress-wrap{height:9px;border-radius:20px;background:#0b1426;
 
 <script>
 const token="__TOKEN__", defaultRepository="__DEFAULT_REPOSITORY__", $=id=>document.getElementById(id);
-let lastJobUpdate=0,allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false;
+let lastJobUpdate=0,allEntries=[],hiddenBefore=0,meetingSerial=0,authenticated=false,ghInstalled=true,jobRunning=false,runtimeReady=false,updateProbeFailures=0;
 try{$("repository").value=localStorage.getItem("zoomAttendance.repository")||defaultRepository;}catch(_){$("repository").value=defaultRepository;}
 $("repository").addEventListener("change",()=>{try{localStorage.setItem("zoomAttendance.repository",$("repository").value.trim());}catch(_){}});
+function setButtons(){$("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;$("localButton").disabled=$("zoomLoginButton").disabled=jobRunning||!runtimeReady;}
 function esc(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{"Content-Type":"application/json","X-Local-Token":token,...(options.headers||{})}});let d={};try{d=await r.json();}catch(_){}if(!r.ok)throw Error(d.message||d.error||("HTTP "+r.status));return d;}
 function note(id,text,bad=false){$(id).textContent=text;$(id).className="notice"+(bad?" bad":"");}
@@ -190,7 +197,7 @@ async function refreshAuth(){
   $("repoName").textContent=d.repo?"Автоматически определён: "+d.repo:($("repository").value.trim()?"Будет использован указанный репозиторий.":"Репозиторий пока не определён — укажите owner/name.");$("authMessage").textContent=d.detail||"";
   $("loginButton").disabled=authenticated||!ghInstalled||d.state==="authorizing";$("loginButton").textContent=authenticated?"GitHub авторизован":(d.state==="authorizing"?"Ожидается подтверждение…":"Авторизовать через GitHub");
   $("installGh").classList.toggle("hidden",ghInstalled);$("deviceBox").classList.toggle("hidden",!d.device_code);$("deviceCode").textContent=d.device_code||"";
-  $("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;
+  setButtons();
   if(!ghInstalled)note("authNotice","Установите GitHub CLI по ссылке выше и перезапустите панель.",true);
   else if(d.state==="authorizing")note("authNotice","Подтвердите вход в браузере. Одноразовый код показан выше.");
   else if(authenticated)note("authNotice","Существующая сессия GitHub CLI будет использована повторно.");
@@ -198,15 +205,18 @@ async function refreshAuth(){
 }
 $("loginButton").onclick=async()=>{ $("loginButton").disabled=true;note("authNotice","Запускается авторизация GitHub CLI…");try{const d=await api("/api/auth/login",{method:"POST",body:JSON.stringify({remember:$("remember").checked})});note("authNotice",d.message);refreshAuth();}catch(e){note("authNotice",e.message,true);$("loginButton").disabled=false;}};
 $("retryRuntime").onclick=async()=>{try{await api("/api/runtime/retry",{method:"POST",body:"{}"});note("authNotice","Повторная подготовка среды запущена.");refreshAuth();}catch(e){note("authNotice",e.message,true);}};
-async function refreshJob(){try{const d=await api("/api/state");jobRunning=!!d.active;$("jobTitle").textContent=d.phase;$("jobMessage").textContent=d.message;$("jobPercent").textContent=d.progress+"%";$("progress").style.width=d.progress+"%";$("submitButton").disabled=!authenticated||jobRunning||!runtimeReady;if(d.updated!==lastJobUpdate){lastJobUpdate=d.updated;if(d.status==="failed")note("submitNotice",d.message,true);if(d.status==="completed")note("submitNotice",d.message);}}catch(e){$("jobMessage").textContent="Не удалось получить состояние: "+e.message;}}
-$("submitButton").onclick=async()=>{let body;try{body=collectConfig();}catch(e){note("submitNotice",e.message,true);return;}const b=$("submitButton");b.disabled=true;note("submitNotice","Проверка параметров и сохранение в GitHub…");try{const d=await api("/api/submit",{method:"POST",body:JSON.stringify(body)});note("submitNotice",d.message);$("meetings").querySelectorAll(".zoom-url,.passcode").forEach(x=>x.value="");refreshJob();refreshAuth();}catch(e){note("submitNotice",e.message,true);b.disabled=!authenticated||!runtimeReady;}};
+async function refreshJob(){try{const d=await api("/api/state");jobRunning=!!d.active;$("jobTitle").textContent=d.phase;$("jobMessage").textContent=d.message;$("jobPercent").textContent=d.progress+"%";$("progress").style.width=d.progress+"%";setButtons();if(d.updated!==lastJobUpdate){lastJobUpdate=d.updated;if(d.status==="failed")note("submitNotice",d.message,true);if(d.status==="completed")note("submitNotice",d.message);}}catch(e){$("jobMessage").textContent="Не удалось получить состояние: "+e.message;}}
+async function submit(localOnly){let body;try{body=collectConfig();}catch(e){note("submitNotice",e.message,true);return;}body.local_only=localOnly;jobRunning=true;setButtons();note("submitNotice",localOnly?"Проверка параметров и подключение…":"Проверка параметров и сохранение в GitHub…");try{const d=await api("/api/submit",{method:"POST",body:JSON.stringify(body)});note("submitNotice",d.message);if(!localOnly)$("meetings").querySelectorAll(".zoom-url,.passcode").forEach(x=>x.value="");refreshJob();refreshAuth();}catch(e){note("submitNotice",e.message,true);jobRunning=false;setButtons();}}
+$("submitButton").onclick=()=>submit(false);$("localButton").onclick=()=>submit(true);
+$("zoomLoginButton").onclick=async()=>{jobRunning=true;setButtons();try{const d=await api("/api/zoom-login",{method:"POST",body:"{}"});note("submitNotice",d.message);refreshJob();}catch(e){note("submitNotice",e.message,true);jobRunning=false;setButtons();}};
 $("addMeeting").onclick=addMeeting;$("level").onchange=renderLogs;$("search").oninput=renderLogs;$("refreshLogs").onclick=refreshLogs;$("copyAll").onclick=()=>copyLogs(allEntries);$("copyFiltered").onclick=()=>copyLogs(filteredEntries());
 $("clearView").onclick=async()=>{hiddenBefore=Date.now();allEntries=[];renderLogs();try{await api("/api/clear",{method:"POST",body:"{}"});note("logNotice","Отображение очищено; файл журнала не удалён.");}catch(e){note("logNotice",e.message,true);}};
 function filteredEntries(){const q=$("search").value.toLowerCase(),lv=$("level").value;return allEntries.filter(e=>(lv==="ALL"||e.level===lv)&&(!q||e.raw.toLowerCase().includes(q)));}
 function renderLogs(){const rows=filteredEntries();$("logCount").textContent=rows.length+" из "+allEntries.length+" записей";$("logs").innerHTML=rows.length?rows.map(e=>'<div class="entry"><span class="time">'+esc(e.time)+'</span><span class="level '+esc(e.level)+'">'+esc(e.level)+'</span><span>'+esc(e.message)+'</span></div>').join(""):'<div class="empty">Нет записей, соответствующих фильтру.</div>';}
 async function refreshLogs(){try{const d=await api("/api/logs");allEntries=d.entries.filter(e=>!hiddenBefore||new Date(e.time.replace(" ","T")).getTime()>hiddenBefore);renderLogs();}catch(e){$("logs").innerHTML='<div class="empty">Ошибка загрузки журнала: '+esc(e.message)+'</div>';}}
+async function refreshUpdate(){try{const d=await api("/api/update");updateProbeFailures=0;$("updateStatus").textContent=d.message||"Проверка обновлений завершена.";}catch(e){updateProbeFailures++;if(updateProbeFailures>=3)setTimeout(()=>location.reload(),1200);}}
 async function copyLogs(rows){try{const value=rows.map(e=>e.raw).join("\n");if(!value)throw Error("Нет записей для копирования");await navigator.clipboard.writeText(value);note("logNotice","Скопировано строк: "+rows.length);}catch(e){note("logNotice","Не удалось скопировать журнал: "+e.message,true);}}
-addMeeting();refreshAuth();refreshJob();refreshLogs();setInterval(refreshLogs,4000);setInterval(refreshJob,1500);setInterval(refreshAuth,10000);
+addMeeting();refreshAuth();refreshJob();refreshLogs();refreshUpdate();setInterval(refreshLogs,4000);setInterval(refreshJob,1500);setInterval(refreshAuth,10000);setInterval(refreshUpdate,10000);
 </script></body></html>"""
 
 
@@ -471,6 +481,11 @@ def _set_job(**values: object) -> None:
         JOB_STATE["updated"] = time.time()
 
 
+def _start_background(target: Any, *args: Any) -> None:
+    """Start a daemon worker behind a small testable scheduling boundary."""
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
 class _UiProgressHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         message = record.getMessage()
@@ -480,8 +495,11 @@ class _UiProgressHandler(logging.Handler):
             ("Контекст браузера создан", "Подготовка страницы встречи", 58),
             ("Страница встречи загружена", "Страница конференции открыта", 63),
             ("Форма имени участника", "Подготовка данных участника", 68),
-            ("Кнопка входа нажата", "Ожидание входа в конференцию", 75),
-            ("Подтверждён вход во встречу", "Вход подтверждён; сессия выполняется", 85),
+            ("Кнопка входа нажата", "Проверка результата входа в Zoom", 75),
+            ("Состояние Zoom изменилось", "Обработка состояния Zoom", 78),
+            ("комнату ожидания", "Ожидание допуска организатора", 80),
+            ("CAPTCHA", "Ожидание ручной проверки CAPTCHA", 82),
+            ("Подтверждено реальное подключение", "Подключение подтверждено", 88),
             ("Сессия завершена", "Сессия завершена", 100),
         ]
         for marker, phase, progress in phases:
@@ -494,58 +512,74 @@ if not any(isinstance(handler, _UiProgressHandler) for handler in logger.handler
     logger.addHandler(_UiProgressHandler())
 
 
-def _job_worker(config: dict[str, object], launch_index: int, repository_hint: str = "") -> None:
+def _job_worker(
+    config: dict[str, object], launch_index: int, repository_hint: str = "", local_only: bool = False
+) -> None:
     global JOB_ACTIVE
-    env = _safe_auth_env()
+    env = _safe_auth_env() if not local_only else os.environ.copy()
     stage = "Проверка рабочего окружения"
     try:
         with RUNTIME_LOCK:
             if RUNTIME_STATE["status"] != "ready":
                 raise RuntimeError("Рабочее окружение ещё не готово. Дождитесь завершения подготовки.")
-        stage = "Проверка авторизации GitHub CLI"
-        _set_job(status="saving", phase="Проверка GitHub",
-                 message="Проверяется доступ к репозиторию GitHub…", progress=10)
-        gh = _gh_path()
-        if not gh or not _run_auth_status(env):
-            raise RuntimeError("GitHub CLI не авторизован. Выполните вход через раздел GitHub.")
-        stage = "Определение GitHub-репозитория"
-        repo_result = subprocess.run(
-            _repo_view_command(gh, repository_hint),
-            cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        repo = repo_result.stdout.strip()
-        if repo_result.returncode != 0 or not GITHUB_REPOSITORY_RE.fullmatch(repo):
-            raise RuntimeError(_friendly_gh_error(repo_result.stderr))
-        secret = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
-        if len(secret.encode("utf-8")) > MAX_SECRET_BYTES:
-            raise ValueError("Размер конфигурации превышает лимит GitHub secret (48 КБ).")
-        stage = "Сохранение GitHub Actions secret"
-        _set_job(status="saving", phase="Сохранение расписания",
-                 message="Сохраняется расписание в GitHub Actions secret…", progress=28)
-        saved = subprocess.run(
-            [gh, "secret", "set", "ZOOM_MEETINGS_JSON", "--repo", repo],
-            cwd=ROOT, env=env, input=secret,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", timeout=60, check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if saved.returncode != 0:
-            raise RuntimeError(_friendly_gh_error(saved.stderr))
-        logger.info("Расписание из %d встреч сохранено в GitHub Actions secret репозитория %s.",
-                    len(config["meetings"]), repo)
-        _cleanup_temporary_auth()
+        if not local_only:
+            stage = "Проверка авторизации GitHub CLI"
+            _set_job(status="saving", phase="Проверка GitHub",
+                     message="Проверяется доступ к репозиторию GitHub…", progress=10)
+            gh = _gh_path()
+            if not gh or not _run_auth_status(env):
+                raise RuntimeError("GitHub CLI не авторизован. Выполните вход через раздел GitHub.")
+            stage = "Определение GitHub-репозитория"
+            repo_result = subprocess.run(
+                _repo_view_command(gh, repository_hint),
+                cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            repo = repo_result.stdout.strip()
+            if repo_result.returncode != 0 or not GITHUB_REPOSITORY_RE.fullmatch(repo):
+                raise RuntimeError(_friendly_gh_error(repo_result.stderr))
+            secret = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
+            if len(secret.encode("utf-8")) > MAX_SECRET_BYTES:
+                raise ValueError("Размер конфигурации превышает лимит GitHub secret (48 КБ).")
+            stage = "Сохранение GitHub Actions secret"
+            _set_job(status="saving", phase="Сохранение расписания",
+                     message="Сохраняется расписание в GitHub Actions secret…", progress=28)
+            saved = subprocess.run(
+                [gh, "secret", "set", "ZOOM_MEETINGS_JSON", "--repo", repo],
+                cwd=ROOT, env=env, input=secret,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if saved.returncode != 0:
+                raise RuntimeError(_friendly_gh_error(saved.stderr))
+            logger.info("Расписание из %d встреч сохранено в GitHub Actions secret репозитория %s.",
+                        len(config["meetings"]), repo)
+            _cleanup_temporary_auth()
         stage = "Подключение к Zoom"
         _set_job(status="connecting", phase="Подключение к Zoom",
-                 message="Расписание сохранено. Запускается браузер и выполняется вход в выбранную встречу…",
+                 message="Открывается окно браузера и выполняется вход в выбранную встречу…",
                  progress=42)
         logger.info("Начат немедленный запуск встречи №%d из локального интерфейса.", launch_index + 1)
-        join_meeting(config, launch_index, manual=True)
+        connected = join_meeting(
+            config, launch_index, manual=True, headless=False, profile_dir=default_profile_dir()
+        )
+        if not connected:
+            _set_job(status="failed", phase="Не допущен в конференцию",
+                     message="Zoom не подтвердил вход в конференцию. Проверьте журнал: участник мог остаться в комнате ожидания или получить запрос проверки.",
+                     progress=100)
+            logger.error("Встреча №%d завершилась без подтверждённого подключения.", launch_index + 1)
+            return
         _set_job(status="completed", phase="Сессия завершена",
-                 message="Скрипт завершил сессию по заданной продолжительности.", progress=100)
+                 message="Подключение к конференции подтверждено; сессия завершилась по продолжительности.", progress=100)
         logger.info("Немедленная сессия встречи №%d завершена.", launch_index + 1)
+    except ZoomJoinError as exc:
+        _set_job(status="failed", phase="Не удалось подключиться", message=str(exc), progress=100)
+        logger.error("Подключение не выполнено (%s): %s", exc.code, exc)
+        if not local_only:
+            _cleanup_temporary_auth()
     except (ConfigError, ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         message = str(exc)
         safe_messages = (
@@ -558,7 +592,8 @@ def _job_worker(config: dict[str, object], launch_index: int, repository_hint: s
         _set_job(status="failed", phase="Ошибка", message=message, progress=100)
         logger.error("Операция завершилась ошибкой на этапе «%s» (%s): %s",
                      stage, type(exc).__name__, message)
-        _cleanup_temporary_auth()
+        if not local_only:
+            _cleanup_temporary_auth()
     except Exception as exc:
         _set_job(status="failed", phase="Ошибка подключения",
                  message="Не удалось подключиться к конференции. Проверьте журнал и параметры встречи.",
@@ -566,7 +601,28 @@ def _job_worker(config: dict[str, object], launch_index: int, repository_hint: s
         safe_stack = "".join(traceback.format_tb(exc.__traceback__))
         logger.error("Необработанная ошибка на этапе «%s» (%s). Стек вызовов:\n%s",
                      stage, type(exc).__name__, safe_stack)
-        _cleanup_temporary_auth()
+        if not local_only:
+            _cleanup_temporary_auth()
+    finally:
+        with JOB_LOCK:
+            JOB_ACTIVE = False
+            JOB_STATE["updated"] = time.time()
+
+
+def _sign_in_worker() -> None:
+    global JOB_ACTIVE
+    try:
+        with RUNTIME_LOCK:
+            if RUNTIME_STATE["status"] != "ready":
+                raise RuntimeError("Рабочее окружение ещё не готово. Дождитесь завершения подготовки.")
+        sign_in(default_profile_dir())
+        _set_job(status="completed", phase="Окно входа закрыто",
+                 message="Окно входа в Zoom закрыто. Повторите подключение, чтобы использовать сохранённую сессию.",
+                 progress=100)
+    except Exception as exc:
+        _set_job(status="failed", phase="Ошибка входа в Zoom",
+                 message="Не удалось открыть окно входа в Zoom. Проверьте журнал.", progress=100)
+        logger.error("Не удалось открыть окно входа в Zoom (%s).", type(exc).__name__)
     finally:
         with JOB_LOCK:
             JOB_ACTIVE = False
@@ -624,6 +680,83 @@ def retry_runtime_preparation() -> None:
             return
         RUNTIME_STATE.update(status="checking", message="Повторная подготовка компонентов…")
     threading.Thread(target=_prepare_runtime, daemon=True).start()
+
+
+def _set_update_state(**values: str) -> None:
+    with UPDATE_LOCK:
+        UPDATE_STATE.update(values)
+
+
+def _monitor_updates(server: ThreadingHTTPServer) -> None:
+    """Check GitHub periodically and restart safely after staging a ZIP update."""
+    while True:
+        delay = 6 * 60 * 60
+        stage_dir: Path | None = None
+        try:
+            result = check_latest_version(timeout=15)
+            latest = str(result["latest_version"])
+            current = str(result["current_version"])
+            if not result["available"]:
+                _set_update_state(
+                    status="current", current_version=current, latest_version=latest,
+                    message=f"Установлена актуальная версия {current}.",
+                )
+                logger.info("Проверка обновлений завершена: версия %s актуальна.", current)
+            else:
+                _set_update_state(
+                    status="available", current_version=current, latest_version=latest,
+                    message=f"Найдена версия {latest}; обновление будет применено автоматически после завершения текущих операций.",
+                )
+                logger.info("Обнаружена новая версия приложения %s.", latest)
+
+                while True:
+                    with JOB_LOCK:
+                        job_active = JOB_ACTIVE
+                    with AUTH_LOCK:
+                        auth_active = AUTH_PROCESS is not None and AUTH_PROCESS.poll() is None
+                    with RUNTIME_LOCK:
+                        runtime_busy = RUNTIME_STATE["status"] in {"checking", "installing"}
+                    if not job_active and not auth_active and not runtime_busy:
+                        break
+                    _set_update_state(
+                        status="waiting", current_version=current, latest_version=latest,
+                        message="Обновление ожидает завершения встречи или авторизации; работа не прерывается.",
+                    )
+                    time.sleep(10)
+
+                _set_update_state(
+                    status="downloading", current_version=current, latest_version=latest,
+                    message=f"Загрузка обновления {latest}…",
+                )
+                commit_sha = str(result["commit_sha"])
+                stage_dir = stage_update(commit_sha, latest, timeout=120)
+                staged_version = read_local_version(stage_dir)
+                if staged_version != latest or staged_version == current:
+                    raise RuntimeError("Загруженный архив не соответствует проверенной новой версии.")
+                launch_updater(stage_dir, ROOT, sys.executable, os.getpid())
+                _set_update_state(
+                    status="restarting", current_version=current, latest_version=staged_version,
+                    message=f"Установка версии {staged_version}; локальная панель перезапустится автоматически.",
+                )
+                logger.warning(
+                    "Начинается автоматическое обновление %s → %s; текущие задачи завершены.",
+                    current, staged_version,
+                )
+                threading.Thread(target=server.shutdown, daemon=True).start()
+                return
+        except Exception as exc:
+            delay = 30 * 60
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            _set_update_state(
+                status="error", current_version=APP_BUILD, latest_version=APP_BUILD,
+                message=f"Обновление недоступно ({type(exc).__name__}); текущая версия продолжает работу.",
+            )
+            logger.warning(
+                "Автоматическое обновление недоступно (%s): %s; повторная проверка позже.",
+                type(exc).__name__, str(exc)[:180],
+            )
+        time.sleep(delay)
 
 
 def log_entries() -> list[dict[str, str]]:
@@ -718,6 +851,9 @@ class Handler(BaseHTTPRequestHandler):
                 state = dict(JOB_STATE)
                 state["active"] = JOB_ACTIVE
             self._json(state)
+        elif path == "/api/update":
+            with UPDATE_LOCK:
+                self._json(dict(UPDATE_STATE))
         else:
             self._json({"error": "Not found"}, 404)
 
@@ -761,20 +897,38 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._json({"error": str(exc)}, 400)
                 return
+            local_only = isinstance(data, dict) and data.get("local_only") is True
             with JOB_LOCK:
                 if JOB_ACTIVE:
                     self._json({"error": "Другая операция уже выполняется."}, 409)
                     return
-                if not auth_status(force=True).get("authenticated"):
+                if not local_only and not auth_status(force=True).get("authenticated"):
                     self._json({"error": "Сначала выполните авторизацию GitHub CLI."}, 401)
                     return
                 JOB_ACTIVE = True
-                JOB_STATE.update(status="saving", phase="Подготовка",
-                                 message="Параметры проверены. Начинается сохранение расписания…",
+                JOB_STATE.update(status="connecting" if local_only else "saving", phase="Подготовка",
+                                 message="Параметры проверены." if local_only else "Параметры проверены. Начинается сохранение расписания…",
                                  progress=5, updated=time.time())
             logger.info("Пользователь отправил конфигурацию через локальный интерфейс; значения полей не журналируются.")
-            threading.Thread(target=_job_worker, args=(config, launch_index, repository_hint), daemon=True).start()
-            self._json({"ok": True, "message": "Параметры приняты. Сохранение и подключение начались."}, 202)
+            _start_background(_job_worker, config, launch_index, repository_hint, local_only)
+            message = "Параметры приняты. Подключение началось." if local_only else "Параметры приняты. Сохранение и подключение начались."
+            self._json({"ok": True, "message": message}, 202)
+            return
+        if path == "/api/zoom-login":
+            with JOB_LOCK:
+                if JOB_ACTIVE:
+                    self._json({"error": "Другая операция уже выполняется."}, 409)
+                    return
+                with RUNTIME_LOCK:
+                    if RUNTIME_STATE["status"] != "ready":
+                        self._json({"error": "Рабочее окружение ещё не готово."}, 409)
+                        return
+                JOB_ACTIVE = True
+                JOB_STATE.update(status="connecting", phase="Вход в Zoom",
+                                 message="Войдите в открывшемся окне Zoom, затем закройте его.",
+                                 progress=50, updated=time.time())
+            _start_background(_sign_in_worker)
+            self._json({"ok": True, "message": "Открывается окно входа в Zoom. Пароль вводится только на странице Zoom."}, 202)
             return
         if path == "/api/runtime/retry":
             retry_runtime_preparation()
@@ -801,18 +955,52 @@ def main() -> None:
         server = ThreadingHTTPServer((HOST, 0), Handler)
     server.daemon_threads = True
     PORT = int(server.server_address[1])
+    update_error = ROOT / "logs" / "update-error.log"
+    if update_error.is_file():
+        try:
+            detail = update_error.read_text(encoding="utf-8", errors="replace").strip()
+            logger.error("Последнее автоматическое обновление было отменено: %s", detail)
+            update_error.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Не удалось прочитать отчёт об обновлении (%s).", type(exc).__name__)
     threading.Thread(target=_prepare_runtime, daemon=True).start()
+    threading.Thread(target=_monitor_updates, args=(server,), daemon=True).start()
     url = "http://" + HOST + ":" + str(PORT) + "/"
+    serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    serve_thread.start()
+
+    # The updater accepts a restart only after the new server has answered a
+    # local HTTP request. A successful import alone is not a readiness signal.
+    health_marker = os.environ.pop("ZOOM_UPDATE_HEALTHCHECK", "")
+    if health_marker:
+        try:
+            connection = http.client.HTTPConnection(HOST, PORT, timeout=5)
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            if response.status != 200:
+                raise RuntimeError(f"Local panel health check returned HTTP {response.status}")
+            marker_path = Path(health_marker)
+            marker_path.parent.mkdir(parents=True, exist_ok=True)
+            marker_path.write_text(APP_BUILD + "\n", encoding="utf-8")
+        except Exception as exc:
+            logger.error("Не удалось подтвердить запуск обновлённой панели (%s).", type(exc).__name__)
+            raise
+
     logger.info("Локальная панель запущена (сборка %s): %s", APP_BUILD, url)
     try:
         webbrowser.open(url, new=2)
     except Exception:
         logger.warning("Не удалось автоматически открыть браузер. Адрес панели: %s", url)
     try:
-        server.serve_forever()
+        serve_thread.join()
     except KeyboardInterrupt:
         logger.info("Остановка локальной панели.")
     finally:
+        if serve_thread.is_alive():
+            server.shutdown()
+            serve_thread.join(timeout=5)
         server.server_close()
         with AUTH_LOCK:
             process = AUTH_PROCESS

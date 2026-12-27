@@ -325,5 +325,26 @@ class ManualJoinTests(unittest.TestCase):
                 bot.join_meeting(config, 0, manual=True)
 
 
+class JoinFailureReportTests(unittest.TestCase):
+    def test_refusal_is_published_as_github_actions_annotation(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        import bot
+
+        config = {"meetings": [{}]}
+        refusal = bot.ZoomJoinError("sign_in_required", "Zoom requires sign in.")
+        output = io.StringIO()
+        with mock.patch.object(bot, "load_config", return_value=config), mock.patch.object(
+            bot, "join_meeting", side_effect=refusal
+        ) as joined, mock.patch.dict("os.environ", {"GITHUB_ACTIONS": "true"}), redirect_stdout(output):
+            status = bot.main(["--run-now"])
+        self.assertEqual(status, 1)
+        self.assertIn("::error title=Zoom join::Zoom requires sign in.", output.getvalue())
+        self.assertTrue(joined.call_args.kwargs["headless"])
+        self.assertIsNone(joined.call_args.kwargs["profile_dir"])
+
+
 if __name__ == "__main__":
     unittest.main()
